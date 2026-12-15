@@ -31,7 +31,10 @@ import { ResponseValue } from 'hapi';
 import { BasicError, TJson } from '../domain';
 import { AxiosError } from 'axios';
 import { logger } from '../infra';
+import { metrics } from '../infra/metrics';
+import { getCorrelationId } from '../infra/requestContext';
 import OpenAPIBackend, { Handler } from 'openapi-backend';
+import { HealthCheck } from './healthCheck';
 
 type ErrorResponseDetails = {
     message: string;
@@ -39,14 +42,35 @@ type ErrorResponseDetails = {
     httpCode: number;
     details?: TJson;
 };
+
+/** The only statuses this connector will ever return for a failure. */
+const PERMITTED_ERROR_STATUSES = Object.freeze([400, 401, 403, 404, 409, 422, 500, 502, 503, 504]);
+
+/**
+ * Clamps a status to the permitted set.
+ *
+ * A defective upstream can otherwise hand Hapi a non-standard code, which makes
+ * `.code()` throw inside the very handler that exists to prevent throwing.
+ */
+export const clampHttpCode = (httpCode: unknown): number =>
+    typeof httpCode === 'number' && PERMITTED_ERROR_STATUSES.includes(httpCode) ? httpCode : 500;
+
+/**
+ * Derives the response for an error.
+ *
+ * Upstream statuses and bodies are never relayed. A core banking system's
+ * payload routinely carries account numbers, internal customer references,
+ * stack frames and backend hostnames; relaying its status furnishes an oracle
+ * for probing it. The detail is logged against the correlation id instead, and
+ * only that identifier is returned.
+ */
 const getErrorDetails = (error: unknown): ErrorResponseDetails => {
-    if(error instanceof TypeError){
-        const {message, cause} = error;
+    if (error instanceof TypeError) {
+        const { message, cause } = error;
         return {
             message: cause ? `${message}: ${cause}` : message,
-            status: "2000",
+            status: '2000',
             httpCode: 500,
-            details: cause ? `${cause}` : message,
         };
     }
     if (error instanceof BasicError) {
@@ -54,30 +78,20 @@ const getErrorDetails = (error: unknown): ErrorResponseDetails => {
         return {
             message,
             status: mlCode,
-            httpCode,
+            httpCode: clampHttpCode(httpCode),
             details,
         };
     }
 
     if (error instanceof AxiosError) {
-        const { response } = error;
-        if (response) {
-            return {
-                message: error.message,
-                status: '2000',
-                httpCode: response.status,
-                details: {
-                    res: JSON.stringify(response.data),
-                    headers: `${response.headers}`
-                }
-            };
-        } else {
-            return {
-                message: error.message,
-                status: '2000',
-                httpCode: 500
-            };
-        }
+        // Mapped onto a fixed set, never passed through.
+        const upstream = error.response?.status;
+        const httpCode = upstream !== undefined && upstream >= 400 && upstream < 500 ? 502 : 503;
+        return {
+            message: 'An upstream dependency did not complete the request',
+            status: '2003',
+            httpCode,
+        };
     }
 
     return {
@@ -97,6 +111,7 @@ export type THandlers = {
 export class BaseRoutes {
     apiSpecFile: string = "";
     routes: ServerRoute[] = [];
+    healthCheck: HealthCheck = new HealthCheck();
 
     async init(handlers: THandlers) {
         // initialise openapi backend with validation
@@ -124,13 +139,30 @@ export class BaseRoutes {
                 ),
         });
 
+        // Liveness: the process is up and the event loop turns. It says nothing
+        // about dependencies, so a restart is not triggered by a CBS outage.
         this.routes.push({
             method: ['GET'],
             path: '/health',
+            handler: async (req: Request, h: ResponseToolkit) =>
+                h.response({ success: true, status: 'alive' }).code(200),
+        });
+
+        // Readiness: dependencies reachable within budget, and not draining.
+        this.routes.push({
+            method: ['GET'],
+            path: '/ready',
             handler: async (req: Request, h: ResponseToolkit) => {
-                const success = true; // todo: think about better healthCheck logic
-                return h.response({ success }).code(success ? 200 : 503);
+                const report = await this.healthCheck.readiness();
+                return h.response({ success: report.ready, ...report }).code(report.ready ? 200 : 503);
             },
+        });
+
+        this.routes.push({
+            method: ['GET'],
+            path: '/metrics',
+            handler: async (req: Request, h: ResponseToolkit) =>
+                h.response(metrics.render()).type('text/plain; version=0.0.4').code(200),
         });
     }
 
@@ -145,9 +177,18 @@ export class BaseRoutes {
     protected handleError(error: unknown, h: ResponseToolkit) {
         const { message, status, httpCode, details } = getErrorDetails(error);
         const { method, path } = h.request;
+        const correlationId = getCorrelationId();
+        // The detail is logged here and nowhere else; the caller receives the
+        // identifier with which to find it.
         logger.error(`error in handling incoming request: `, {
-            method, path, message, status, httpCode, details
+            method,
+            path,
+            message,
+            status,
+            httpCode,
+            details,
+            cause: error instanceof Error ? error.message : String(error),
         });
-        return h.response({ status, message, details }).code(httpCode);
+        return h.response({ status, message, correlationId }).code(clampHttpCode(httpCode));
     }
 }

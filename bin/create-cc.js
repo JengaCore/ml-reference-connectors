@@ -1,95 +1,124 @@
 #!/usr/bin/env node
 
+'use strict';
+
+/**
+ * Scaffolds a connector project from the templates shipped inside this package.
+ *
+ * The templates are the ones published alongside the installed version, so what
+ * is scaffolded matches the library the operator installed. Nothing is cloned at
+ * run time, so a moving `main` cannot change the output and no temporary
+ * directory is created for a symlink race to exploit.
+ */
+
 const fs = require("fs");
 const path = require("path");
-const os = require("os");
-const { program } = require("commander");
-const simpleGit = require("simple-git");
-const ejs = require("ejs");
 
-const GIT_REPO_URL = "https://github.com/mojaloop/ml-reference-connectors.git";
-const validModes = ["fxp", "dfsp"];
+const VALID_MODES = ["fxp", "dfsp"];
+const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
-program
-  .option("-m, --mode <mode>", "Mode: fxp or dfsp")
-  .option("-n, --name <name>", "Name of the connector project");
+/** Files rendered as text. Everything else is copied byte for byte. */
+const RENDERABLE_EXTENSIONS = new Set([
+  ".json", ".yml", ".yaml", ".md", ".ts", ".js", ".mjs", ".cjs", ".example", ".env", ".txt", "",
+]);
 
-program.parse(process.argv);
-const { mode, name } = program.opts();
+/** Files never copied into a scaffolded project. */
+const EXCLUDED = new Set(["node_modules", "dist", "coverage", ".git"]);
 
-if (!mode || !name) {
-  console.error("Both --mode and --name options are required.");
-  process.exit(1);
+function fail(message) {
+  console.error(message);
+  process.exitCode = 1;
 }
 
-if (!validModes.includes(mode)) {
-  console.error(`Invalid mode. Must be one of: ${validModes.join(", ")}`);
-  process.exit(1);
+function parseArgs(argv) {
+  const opts = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "-m" || arg === "--mode") opts.mode = argv[++i];
+    else if (arg === "-n" || arg === "--name") opts.name = argv[++i];
+    else if (arg === "-h" || arg === "--help") opts.help = true;
+  }
+  return opts;
 }
 
-const destDir = path.resolve(process.cwd(), name);
-if (fs.existsSync(destDir)) {
-  console.error(`Folder "${name}" already exists in this directory.`);
-  process.exit(1);
+const USAGE = `Usage: create-cc --mode <fxp|dfsp> --name <project-name>
+
+  -m, --mode  Mode: fxp or dfsp
+  -n, --name  Name of the connector project (lowercase letters, digits, hyphens)
+`;
+
+/**
+ * Substitutes the single supported token. No template engine runs over the
+ * files, so a `<%` sequence in a template cannot execute code locally.
+ */
+function render(content, data) {
+  return content.replace(/<%[=-]?\s*projectName\s*-?%>/g, data.projectName);
 }
 
-const tmpDir = path.join(os.tmpdir(), `core-connector-templates-${Date.now()}`);
-const examplePath = `examples/${mode}`;
-
-function renderTemplateDir(src, dest, data) {
+function copyTemplateDir(src, dest, data) {
   fs.mkdirSync(dest, { recursive: true });
 
-  for (const entry of fs.readdirSync(src)) {
-    const srcPath = path.join(src, entry);
-    const destPath = path.join(dest, entry);
-    const stat = fs.statSync(srcPath);
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (EXCLUDED.has(entry.name)) continue;
+    const srcPath = path.join(src, entry.name);
+    const destPath = path.join(dest, entry.name);
 
-    if (stat.isDirectory()) {
-      renderTemplateDir(srcPath, destPath, data);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) {
+      copyTemplateDir(srcPath, destPath, data);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+
+    if (RENDERABLE_EXTENSIONS.has(path.extname(entry.name))) {
+      fs.writeFileSync(destPath, render(fs.readFileSync(srcPath, "utf-8"), data));
     } else {
-      const content = fs.readFileSync(srcPath, "utf-8");
-      const rendered = ejs.render(content, data);
-      fs.writeFileSync(destPath, rendered);
+      fs.copyFileSync(srcPath, destPath);
     }
   }
 }
 
-(async () => {
-  const git = simpleGit();
+function main() {
+  const { mode, name, help } = parseArgs(process.argv.slice(2));
+
+  if (help) {
+    console.log(USAGE);
+    return;
+  }
+  if (!mode || !name) {
+    return fail(`Both --mode and --name options are required.\n\n${USAGE}`);
+  }
+  if (!VALID_MODES.includes(mode)) {
+    return fail(`Invalid mode. Must be one of: ${VALID_MODES.join(", ")}`);
+  }
+  if (!NAME_PATTERN.test(name)) {
+    return fail(
+      `Invalid name "${name}". Use lowercase letters, digits and hyphens, up to 64 characters.`
+    );
+  }
+
+  const cwd = process.cwd();
+  const destDir = path.resolve(cwd, name);
+  // The validated name cannot traverse, but the result is checked regardless.
+  if (destDir !== path.join(cwd, name)) {
+    return fail(`Refusing to write outside the working directory.`);
+  }
+  if (fs.existsSync(destDir)) {
+    return fail(`Folder "${name}" already exists in this directory.`);
+  }
+
+  const templatePath = path.join(__dirname, "..", "examples", mode);
+  if (!fs.existsSync(templatePath)) {
+    return fail(`Template "${mode}" is not present in this installation.`);
+  }
 
   try {
-    console.log("Cloning template repository...");
-    await git.clone(GIT_REPO_URL, tmpDir, ["--branch", "main", "--single-branch"]);
-
-    const templatePath = path.join(tmpDir, examplePath);
-    if (!fs.existsSync(templatePath)) {
-      throw new Error(`Template "${mode}" not found in repo.`);
-    }
-
     console.log(`Rendering ${mode} template with project name "${name}"...`);
-    renderTemplateDir(templatePath, destDir, { projectName: name });
-
-    console.log(`✅ Connector project created at ${destDir}`);
+    copyTemplateDir(templatePath, destDir, { projectName: name });
+    console.log(`Connector project created at ${destDir}`);
   } catch (err) {
-    console.error("❌ Error:", err.message);
-  } finally {
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch (cleanupErr) {
-      console.warn("⚠️ Could not remove temp directory:", cleanupErr.message);
-    }
+    fail(`Error: ${err.message}`);
   }
-})();
+}
 
-process.on("SIGINT", () => {
-  try {
-    if (fs.existsSync(tmpDir)) {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-      console.log("\n🧹 Temp directory cleaned up after Ctrl+C");
-    }
-  } catch (err) {
-    console.warn("\n⚠️ Failed to cleanup temp directory:", err.message);
-  } finally {
-    process.exit(130); // Exit with code for SIGINT
-  }
-});
+main();

@@ -25,3 +25,6 @@
  ******/
 export * from "./axiosHttpClient";
 export * from "./logger";
+export * from "./metrics";
+export * from "./redact";
+export * from "./requestContext";

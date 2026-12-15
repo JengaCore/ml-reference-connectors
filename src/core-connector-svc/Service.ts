@@ -40,7 +40,15 @@ import { IFxpCoreConnectorAgg } from '../domain/FXPClient';
 import { ServiceError } from './errors';
 import { FXPCoreConnectorAggregate } from '../domain/fxpCoreConnectorAgg';
 import { FXPCoreConnectorRoutes } from './fxpCoreConnectorRoutes';
+import { HealthCheck } from './healthCheck';
 import path from 'path';
+
+/** Hapi takes milliseconds. Sixty of them is not a drain. */
+export const DEFAULT_DRAIN_TIMEOUT_MS = 30000;
+/** Hapi's accidental 1 MB default, stated deliberately. */
+export const DEFAULT_MAX_PAYLOAD_BYTES = 1048576;
+/** Beneath the switch's own timeout, so the connector answers first. */
+export const DEFAULT_SERVER_TIMEOUT_MS = 30000;
 
 export type TCoreConnectorServiceDeps<D, F> = {
     httpClient?: IHTTPClient;
@@ -56,6 +64,14 @@ export type TCoreConnectorServiceDeps<D, F> = {
     fxpClient?: IFXPClient;
     sdkApiSpec?: string;
     dfspApiSpec?: string;
+    /** How long in-flight requests are given to finish on shutdown, in ms. */
+    drainTimeoutMs?: number;
+    /** Largest request body either server accepts, in bytes. */
+    maxPayloadBytes?: number;
+    /** Server-side request timeout, in ms. Zero disables it. */
+    serverTimeoutMs?: number;
+    /** Installs SIGTERM and SIGINT handlers that drain, then exit. Default true. */
+    handleSignals?: boolean;
 };
 
 export const coreConnectorServiceFactory = <D, F>(deps: TCoreConnectorServiceDeps<D, F>) => {
@@ -76,8 +92,19 @@ export class CoreConnectorService<D, F> implements IService<D, F> {
     sdkClient: ISDKClient | undefined;
     sdkApiSpec: string | undefined;
     dfspApiSpec: string | undefined;
+    readonly healthCheck: HealthCheck = new HealthCheck();
+    private readonly drainTimeoutMs: number;
+    private readonly maxPayloadBytes: number;
+    private readonly serverTimeoutMs: number;
+    private readonly handleSignals: boolean;
+    private signalHandlersInstalled = false;
+    private stopping: Promise<void> | undefined;
 
     constructor(deps: TCoreConnectorServiceDeps<D, F>) {
+        this.drainTimeoutMs = deps.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+        this.maxPayloadBytes = deps.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
+        this.serverTimeoutMs = deps.serverTimeoutMs ?? DEFAULT_SERVER_TIMEOUT_MS;
+        this.handleSignals = deps.handleSignals ?? true;
         this.httpClient = deps.httpClient;
         this.dfspServer = deps.dfspServer;
         this.config = deps.config;
@@ -115,6 +142,8 @@ export class CoreConnectorService<D, F> implements IService<D, F> {
             }
             await this.startInFXPMode(this.fxpClient, this.logger);
         }
+        this.installSignalHandlers();
+        this.registerHealthProbes();
         this.logger.info('Core Connector Server started');
     }
 
@@ -134,7 +163,17 @@ export class CoreConnectorService<D, F> implements IService<D, F> {
                 this.config.sdkSchemeAdapter.SDK_BASE_URL,
                 this.config.sdkSchemeAdapter.WAIT_TIME,
                 this.config.sdkSchemeAdapter.TRANSACTION_EXECUTION_RETRIES,
-                this.config.sdkSchemeAdapter.HTTP_TIMEOUT
+                this.config.sdkSchemeAdapter.HTTP_TIMEOUT,
+                {
+                    maxBackoffMs: this.config.sdkSchemeAdapter.MAX_BACKOFF,
+                    maxElapsedMs: this.config.sdkSchemeAdapter.MAX_ELAPSED,
+                    retryUnsafeMethods: this.config.sdkSchemeAdapter.RETRY_UNSAFE_METHODS,
+                    maxConcurrentRequests: this.config.sdkSchemeAdapter.MAX_CONCURRENT_REQUESTS,
+                    circuitBreakerFailureThreshold:
+                        this.config.sdkSchemeAdapter.CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+                    circuitBreakerResetTimeoutMs:
+                        this.config.sdkSchemeAdapter.CIRCUIT_BREAKER_RESET_TIMEOUT,
+                },
             );
             this.sdkClient = sdkClient;
         }
@@ -161,9 +200,11 @@ export class CoreConnectorService<D, F> implements IService<D, F> {
                 this.sdkServer = new Server({
                     host: this.config.server.SDK_SERVER_HOST,
                     port: this.config.server.SDK_SERVER_PORT,
+                    routes: this.routeDefaults(),
                 });
                 await this.sdkServer.register(createPlugins({ logger }));
                 const sdkCoreConnectorRoutes = new SDKCoreConnectorRoutes<D>(dfspAggregate, logger, this.sdkApiSpec);
+                sdkCoreConnectorRoutes.healthCheck = this.healthCheck;
                 await sdkCoreConnectorRoutes.initialise();
                 this.sdkServer.route(sdkCoreConnectorRoutes.getRoutes());
             }
@@ -172,9 +213,11 @@ export class CoreConnectorService<D, F> implements IService<D, F> {
                 this.dfspServer = new Server({
                     host: this.config.server.DFSP_SERVER_HOST,
                     port: this.config.server.DFSP_SERVER_PORT,
+                    routes: this.routeDefaults(),
                 });
                 await this.dfspServer.register(createPlugins({ logger }));
                 const dfspCoreConnectorRoutes = new DFSPCoreConnectorRoutes<D>(dfspAggregate, logger, this.dfspApiSpec);
+                dfspCoreConnectorRoutes.healthCheck = this.healthCheck;
                 await dfspCoreConnectorRoutes.initialise();
                 this.dfspServer.route(dfspCoreConnectorRoutes.getRoutes());
             }
@@ -188,9 +231,11 @@ export class CoreConnectorService<D, F> implements IService<D, F> {
                 this.fxpServer = new Server({
                     host: this.config.server.SDK_SERVER_HOST,
                     port: this.config.server.SDK_SERVER_PORT,
+                    routes: this.routeDefaults(),
                 });
                 await this.fxpServer.register(createPlugins({ logger }));
                 const fxpCoreConnectorRoutes = new FXPCoreConnectorRoutes(fxpAggregate, logger, this.sdkApiSpec);
+                fxpCoreConnectorRoutes.healthCheck = this.healthCheck;
                 await fxpCoreConnectorRoutes.initialise();
 
                 this.fxpServer.route(fxpCoreConnectorRoutes.getRoutes());
@@ -207,6 +252,36 @@ export class CoreConnectorService<D, F> implements IService<D, F> {
         }
     }
 
+    /**
+     * Registers the readiness probes. The core banking client contributes one
+     * only when it implements the optional `healthCheck`.
+     */
+    private registerHealthProbes(): void {
+        const cbsClient = this.cbsClient;
+        if (cbsClient?.healthCheck) {
+            this.healthCheck.addProbe({
+                name: 'cbs',
+                check: () => cbsClient.healthCheck!(),
+            });
+        }
+        const sdkClient = this.sdkClient;
+        if (sdkClient) {
+            this.healthCheck.addProbe({
+                name: 'scheme-adapter',
+                check: async () => {
+                    try {
+                        // A lookup for a transfer that cannot exist: a response of
+                        // any kind proves reachability without moving money.
+                        await sdkClient.getTransfers('00000000-0000-1000-8000-000000000000');
+                        return true;
+                    } catch (error: unknown) {
+                        return error instanceof Error && !/ECONN|ETIMEDOUT|EAI_AGAIN|socket hang up/i.test(error.message);
+                    }
+                },
+            });
+        }
+    }
+
     checkAndValidateMode(): 'fxp' | 'dfsp' {
         if (this.config.server.MODE === 'fxp' && this.config.fxpConfig !== undefined) {
             return 'fxp';
@@ -216,13 +291,60 @@ export class CoreConnectorService<D, F> implements IService<D, F> {
         throw ServiceError.invalidConfigurationError('Failed to determine connector mode. FXP or DFSP', '0', 0);
     }
 
-    async stop() {
-        if (this.sdkServer && this.dfspServer) {
-            await this.sdkServer.stop({ timeout: 60 });
-            await this.dfspServer.stop({ timeout: 60 });
-        }
+    /**
+     * Stops whichever servers exist, draining first.
+     *
+     * The FXP server was previously never stopped, and the drain timeout was 60
+     * milliseconds, which is not a drain. Readiness is failed before the drain
+     * begins, so the orchestrator stops routing payment traffic before the
+     * listeners close.
+     */
+    async stop(): Promise<void> {
+        if (this.stopping) return this.stopping;
+        this.stopping = this.drainAndStop();
+        return this.stopping;
+    }
+
+    private async drainAndStop(): Promise<void> {
+        this.healthCheck.beginDraining();
+        const servers = [this.sdkServer, this.dfspServer, this.fxpServer].filter(
+            (server): server is Server => server !== undefined,
+        );
+        await Promise.all(
+            servers.map(async (server) => {
+                try {
+                    await server.stop({ timeout: this.drainTimeoutMs });
+                } catch (error: unknown) {
+                    this.logger?.error('Error stopping server', { message: (error as Error)?.message });
+                }
+            }),
+        );
         if (this.logger) {
             this.logger.info('Service Stopped');
         }
+    }
+
+    private routeDefaults() {
+        return {
+            payload: { maxBytes: this.maxPayloadBytes },
+            timeout: { server: this.serverTimeoutMs > 0 ? this.serverTimeoutMs : false as const },
+        };
+    }
+
+    /**
+     * Ceases accepting, drains, then exits. Without this a rolling update kills
+     * the process mid-transfer, funds reserved and uncommitted.
+     */
+    private installSignalHandlers(): void {
+        if (!this.handleSignals || this.signalHandlersInstalled) return;
+        this.signalHandlersInstalled = true;
+        const onSignal = (signal: NodeJS.Signals) => {
+            this.logger?.info(`Received ${signal}; draining`);
+            this.stop()
+                .then(() => process.exit(0))
+                .catch(() => process.exit(1));
+        };
+        process.once('SIGTERM', onSignal);
+        process.once('SIGINT', onSignal);
     }
 }

@@ -6,6 +6,10 @@ export  type TFxQuoteResponse = components["schemas"]["FxQuotesPostBackendRespon
 export type TConfirmFxTransferRequest = components["schemas"]["FxTransfersPostBackendRequest"]
 export type TConfirmFxTransferResponse = components["schemas"]["FxTransfersPostBackendResponse"]
 export type TNotifyFxTransferStateRequest = components["schemas"]["FxTransfersPutBackendRequest"]
+/**
+ * The FXP backend API describes a bodiless 200 for the commit notification, so
+ * this alias is `void` deliberately rather than by omission.
+ */
 export type TNotifyFxTransferStateResponse = void;
 
 export type TFxpConfig<C> = {

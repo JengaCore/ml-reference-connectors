@@ -1,1 +1,3 @@
-disabled: true
+# Vulnerability scanning is enabled. Do not disable it: the production tree is
+# scanned on every build and a high-severity finding fails it.
+fail-on-severity: high

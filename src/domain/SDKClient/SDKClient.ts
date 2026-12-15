@@ -39,6 +39,19 @@ import {
 import { IHTTPClient, ILogger, THttpResponse, TJson } from '../interfaces';
 import { SDKClientError } from './errors';
 import { AxiosError } from 'axios';
+import { assertValidOutboundTransferResponse, assertValidTransferStatusResponse } from './responseValidation';
+import { backoffDelay, Bulkhead, CircuitBreaker, sleep } from '../resilience';
+
+/** HTTP methods whose repetition is safe without an idempotency key. */
+const IDEMPOTENT_METHODS = Object.freeze(['GET', 'PUT', 'DELETE']);
+
+/** Transport-level codes that denote a request that may never have been served. */
+const RETRYABLE_CODES = Object.freeze(['ECONNABORTED', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN']);
+
+/** Upstream statuses worth a second attempt. */
+const RETRYABLE_STATUSES = Object.freeze([502, 503, 504]);
+
+export type TRetryDecision = { retry: boolean; reason: string };
 
 export const SDK_ROUTES = Object.freeze({
     transfers: 'transfers',
@@ -51,26 +64,72 @@ export class SDKClient implements ISDKClient {
     private readonly waitTime: number;
     private readonly retries: number;
     private readonly httpTimeout: number;
+    private readonly maxBackoffMs: number;
+    private readonly maxElapsedMs: number;
+    private readonly retryUnsafeMethods: boolean;
+    private readonly bulkhead: Bulkhead;
+    private readonly breaker: CircuitBreaker;
 
     constructor(deps: TSDKClientDeps) {
         this.logger = deps.logger;
         this.httpClient = deps.httpClient;
         this.SDK_SCHEME_ADAPTER_BASE_URL = deps.schemeAdapterUrl;
-        this.waitTime = !deps.waitTime ? 2000 : deps.waitTime;
-        this.retries = !deps.retries ? 3 : deps.retries;
-        this.httpTimeout = !deps.httpTimeout ? 5000 : deps.httpTimeout;
+        // `?? ` rather than `!x`, so an explicit 0 is honoured instead of being
+        // silently replaced by the default.
+        this.waitTime = deps.waitTime ?? 250;
+        this.retries = deps.retries ?? 3;
+        this.httpTimeout = deps.httpTimeout ?? 5000;
+        this.maxBackoffMs = deps.maxBackoffMs ?? 2000;
+        this.maxElapsedMs = deps.maxElapsedMs ?? 15000;
+        // Repeating a POST /transfers without an idempotency key can initiate a
+        // second payment, so unsafe methods are not retried unless the operator
+        // opts in, having supplied deduplication of their own.
+        this.retryUnsafeMethods = deps.retryUnsafeMethods ?? false;
+        this.bulkhead = new Bulkhead('sdk-scheme-adapter', deps.maxConcurrentRequests ?? 0);
+        this.breaker = new CircuitBreaker({
+            name: 'sdk-scheme-adapter',
+            failureThreshold: deps.circuitBreakerFailureThreshold ?? 0,
+            resetTimeoutMs: deps.circuitBreakerResetTimeoutMs ?? 30000,
+        });
+    }
+
+    /** Decides whether an error warrants another attempt. Classify first, act second. */
+    shouldRetry(error: unknown, method: string): TRetryDecision {
+        if (!IDEMPOTENT_METHODS.includes(method) && !this.retryUnsafeMethods) {
+            return { retry: false, reason: `${method} is not safe to repeat without an idempotency key` };
+        }
+        if (!(error instanceof AxiosError)) {
+            return { retry: false, reason: 'not a transport error' };
+        }
+        const status = error.response?.status;
+        if (status === undefined) {
+            if (error.code !== undefined && RETRYABLE_CODES.includes(error.code)) {
+                return { retry: true, reason: `transport error ${error.code}` };
+            }
+            return { retry: true, reason: 'no response received' };
+        }
+        if (RETRYABLE_STATUSES.includes(status)) {
+            return { retry: true, reason: `upstream status ${status}` };
+        }
+        return { retry: false, reason: `terminal upstream status ${status}` };
+    }
+
+    private async guarded<T>(operation: () => Promise<T>): Promise<T> {
+        return this.bulkhead.run(() => this.breaker.run(operation));
     }
 
     async initiateTransfer(
         transfer: TSDKOutboundTransferRequest,
     ): Promise<THttpResponse<TSDKOutboundTransferResponse>> {
-        this.logger.info('SDKClient initiate receiveTransfer', transfer);
+        this.logger.info('SDKClient initiate transfer', { homeTransactionId: transfer.homeTransactionId });
 
         const res = await this.makeRequestWithRetries<TSDKOutboundTransferRequest, TSDKOutboundTransferResponse>(
             `${this.SDK_SCHEME_ADAPTER_BASE_URL}/${SDK_ROUTES.transfers}`,
             transfer,
             'POST',
         );
+        // Responses are never schema-checked by openapi-backend; validate here.
+        assertValidOutboundTransferResponse(res.data);
         return res;
     }
 
@@ -78,94 +137,91 @@ export class SDKClient implements ISDKClient {
         transferAccept: TSDKTransferContinuationRequest,
         id: string,
     ): Promise<THttpResponse<TtransferContinuationResponse>> {
-        this.logger.info('SDKClient initiate update receiveTransfer %s', transferAccept);
+        this.logger.info('SDKClient update transfer', { transferId: id });
 
         const res = await this.makeRequestWithRetries<TSDKTransferContinuationRequest, TtransferContinuationResponse>(
             `${this.SDK_SCHEME_ADAPTER_BASE_URL}/${SDK_ROUTES.transfers}/${id}`,
             transferAccept,
             'PUT',
         );
+        assertValidOutboundTransferResponse(res.data);
         return res;
     }
 
+    /**
+     * Issues a request, retrying only what classification says is retryable.
+     *
+     * The back-off sleep lives inside the retry branch, so a successful call
+     * returns immediately rather than paying an unconditional two-second floor.
+     * Total elapsed time is bounded, not merely the attempt count.
+     */
     private async makeRequestWithRetries<Req extends TJson, Res extends TJson>(
         url: string,
         data: Req,
         method: 'POST' | 'PUT' | 'GET' | 'PATCH' | 'DELETE',
     ): Promise<THttpResponse<Res>> {
-        let continue_loop: boolean = false;
-        let attempts: number = 0;
-        let tranRes: THttpResponse<Res> | undefined = undefined;
+        const startedAt = Date.now();
         const errorsOccured: string[] = [];
-        let success: boolean = false;
+        let attempts = 0;
 
-        do {
+        for (;;) {
+            attempts += 1;
             try {
-                const res = await this.httpClient.send<Res>({
-                    url: url,
-                    data: data,
-                    method: method,
-                    headers: {
-                        'Content-Type': 'application/json',
-                    },
-                    timeout: this.httpTimeout,
-                });
-                if (res.statusCode === 200) {
-                    tranRes = res;
-                    success = true;
-                    continue_loop = false;
+                const res = await this.guarded(() =>
+                    this.httpClient.send<Res>({
+                        url: url,
+                        data: data,
+                        method: method,
+                        headers: {
+                            'Content-Type': 'application/json',
+                        },
+                        timeout: this.httpTimeout,
+                    }),
+                );
+                // The whole 2xx range is a success; a 202 is not a failure.
+                if (res.statusCode >= 200 && res.statusCode < 300) {
+                    return res;
                 }
+                errorsOccured.push(`Unexpected status ${res.statusCode}`);
+                throw SDKClientError.genericTransferError(
+                    `Scheme adapter returned status ${res.statusCode} for ${method} ${url}`,
+                );
             } catch (error: unknown) {
-                let errMessage = (error as Error).message || 'Unknown Error';
-                this.logger.error(`error in executing Transfer: ${errMessage}`);
-                if (error instanceof AxiosError) {
-                    if (error.response?.status === 504) {
-                        continue_loop = true;
-                        errorsOccured.push('Gateway timedout 504');
-                    }
+                const errMessage = (error as Error).message || 'Unknown Error';
+                const decision = this.shouldRetry(error, method);
+                this.logger.error(`Error calling the scheme adapter: ${errMessage}`, {
+                    method,
+                    attempt: attempts,
+                    retry: decision.retry,
+                    reason: decision.reason,
+                });
+                errorsOccured.push(errMessage);
 
-                    if (error.code === 'ECONNABORTED') {
-                        continue_loop = true;
-                        errorsOccured.push('Http Timeout waiting for response');
-                    }
-
-                    if (error.response?.status !== 200) {
-                        continue_loop = false;
-                        errorsOccured.push(JSON.stringify(error.response ? error.response.data : error.message));
-                        throw error;
-                    }
-
-                    this.logger.error('Error from SDK', error.response?.data);
-                    errMessage = JSON.stringify(error.response?.data);
+                const elapsed = Date.now() - startedAt;
+                if (!decision.retry || attempts > this.retries || elapsed >= this.maxElapsedMs) {
+                    if (error instanceof SDKClientError) throw error;
+                    if (!decision.retry) throw error;
+                    throw SDKClientError.genericTransferError(
+                        `Performing transaction failed after ${attempts} attempts. Errors ==> ${errorsOccured.toString()}`,
+                    );
                 }
-            }
-            attempts++;
-            if (attempts > this.retries) {
-                continue_loop = false;
-            }
 
-            const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-            await sleep(this.waitTime);
-        } while (continue_loop);
-
-        if (!tranRes) {
-            throw SDKClientError.genericTransferError(
-                `Performing transaction failed after ${this.retries} retries. Errors ==> ${errorsOccured.toString()}`,
-            );
+                const delay = Math.min(
+                    backoffDelay(attempts, this.waitTime, this.maxBackoffMs),
+                    Math.max(0, this.maxElapsedMs - elapsed),
+                );
+                await sleep(delay);
+            }
         }
-        if (!success) {
-            throw SDKClientError.genericTransferError(
-                `Performing transaction failed after ${this.retries} retries. Errors ==> ${errorsOccured.toString()}`,
-            );
-        }
-        return tranRes;
     }
 
     async getTransfers(transferId: string): Promise<TGetTransfersResponse> {
         this.logger.debug(`SDK Client get transfers with id ${transferId}`);
         try {
-            const res = await this.httpClient.get<TGetTransfersResponse>(
-                `${this.SDK_SCHEME_ADAPTER_BASE_URL}/transfers/${transferId}`,
+            const res = await this.guarded(() =>
+                this.httpClient.get<TGetTransfersResponse>(
+                    `${this.SDK_SCHEME_ADAPTER_BASE_URL}/transfers/${transferId}`,
+                ),
             );
             if (res.statusCode !== 200) {
                 const { statusCode, data, error } = res;
@@ -173,7 +229,7 @@ export class SDKClient implements ISDKClient {
                 this.logger.warn(errMessage, { statusCode, data, error });
                 throw SDKClientError.getTransfersError(errMessage, { httpCode: statusCode });
             }
-            return res.data;
+            return assertValidTransferStatusResponse<TGetTransfersResponse>(res.data);
         } catch (error: unknown) {
             if (error instanceof SDKClientError) throw error;
             let errMessage = `SDKClient get transfers error: ${(error as Error)?.message}`;
@@ -187,11 +243,13 @@ export class SDKClient implements ISDKClient {
     }
 
     async postAccounts(accounts: TAccountCreationRequest): Promise<TAccountCreationResponse> {
-        this.logger.debug(`SDK Client post accounts`, accounts);
+        this.logger.debug(`SDK Client post accounts`, { count: accounts.length });
         try {
-            const res = await this.httpClient.post<TAccountCreationRequest, TAccountCreationResponse>(
-                `${this.SDK_SCHEME_ADAPTER_BASE_URL}/accounts`,
-                accounts,
+            const res = await this.guarded(() =>
+                this.httpClient.post<TAccountCreationRequest, TAccountCreationResponse>(
+                    `${this.SDK_SCHEME_ADAPTER_BASE_URL}/accounts`,
+                    accounts,
+                ),
             );
             if (res.statusCode !== 200) {
                 const { statusCode, data, error } = res;
@@ -215,13 +273,15 @@ export class SDKClient implements ISDKClient {
     async deleteAccounts(id: string, idType: string): Promise<void> {
         this.logger.debug(`SDK Client delete accounts`, { Type: idType, Id: id });
         try {
-            const res = await this.httpClient.send<unknown>({
-                url: `${this.SDK_SCHEME_ADAPTER_BASE_URL}/accounts/${idType}/${id}`,
-                method: 'DELETE',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-            });
+            const res = await this.guarded(() =>
+                this.httpClient.send<unknown>({
+                    url: `${this.SDK_SCHEME_ADAPTER_BASE_URL}/accounts/${idType}/${id}`,
+                    method: 'DELETE',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                }),
+            );
             if (res.statusCode !== 200) {
                 const { statusCode, data, error } = res;
                 const errMessage = 'SDKClient delete account failed';

@@ -36,8 +36,8 @@ export const config = Convict<IConnectorConfigSchema<never, TBlueBankConfig>>({
             env: 'DFSP_SERVER_PORT',
         },
         MODE: {
-            doc: 'Core Connector Mode. dfsp or fxp',
-            format: String,
+            doc: 'Core Connector Mode. A typo must fail start-up, not pick a mode.',
+            format: ['dfsp', 'fxp'],
             default: null, // required
             env: 'MODE',
         },
@@ -50,10 +50,22 @@ export const config = Convict<IConnectorConfigSchema<never, TBlueBankConfig>>({
             env: 'SDK_BASE_URL',
         },
         HTTP_TIMEOUT: {
-            doc: 'Http Timeout',
+            doc: 'Per-request timeout against the scheme adapter, in ms',
             format: Number,
             default: 10000,
             env: 'HTTP_TIMEOUT',
+        },
+        WAIT_TIME: {
+            doc: 'Base retry back-off against the scheme adapter, in ms',
+            format: Number,
+            default: 250,
+            env: 'WAIT_TIME',
+        },
+        TRANSACTION_EXECUTION_RETRIES: {
+            doc: 'Retry attempts beyond the first, for retryable failures only',
+            format: Number,
+            default: 3,
+            env: 'TRANSACTION_EXECUTION_RETRIES',
         },
     },
     fxpConfig: {

@@ -58,8 +58,10 @@ import {
     TSDKOutboundTransferRequest,
     TSDKOutboundTransferResponse,
     TtransferContinuationResponse,
+    TtransferErrorResponse,
 } from './SDKClient';
 import { isAxiosLikeError } from './utils';
+import { amountsEqual, Money, normaliseAmount, sumAmounts } from './money';
 
 export const aggregateFactory = <D>(
     cbsConfig: TCBSConfig<D>,
@@ -87,7 +89,7 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
 
     //Payee
     async getParties(id: string, IdType: string, idSubValue?: string): Promise<Party> {
-        this.logger.info(`Getting party information for ${id}`);
+        this.logger.info(`Getting party information for idType ${IdType}`);
         if (!(IdType === this.cbsConfig.SUPPORTED_ID_TYPE)) {
             throw AggregateError.unsupportedIdTypeError();
         }
@@ -95,20 +97,39 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
     }
 
     async quoteRequest(quoteRequest: TQuoteRequest): Promise<TQuoteResponse> {
-        this.logger.info(`Calculating quote for ${quoteRequest.to.idValue} and amount ${quoteRequest.amount}`);
+        this.logger.info('Calculating quote', { transactionId: quoteRequest.transactionId });
         if (quoteRequest.to.idType !== this.cbsConfig.SUPPORTED_ID_TYPE) {
             throw AggregateError.unsupportedIdTypeError();
         }
         if (quoteRequest.currency !== this.cbsConfig.CURRENCY) {
             throw AggregateError.unsupportedCurrencyError();
         }
-        if (!this.checkQuoteExtensionLists(quoteRequest)) {
-            this.logger.warn('Some extensionLists are undefined. Checks Failed', quoteRequest);
-        }
+        this.enforceExtensionLists(
+            this.hasCompleteQuoteExtensionLists(quoteRequest),
+            'quote',
+            quoteRequest.transactionId,
+        );
         return await this.cbsClient.getQuote(quoteRequest);
     }
 
-    private checkQuoteExtensionLists(quoteRequest: TQuoteRequest): boolean {
+    /**
+     * Applies the extension-list policy. Absent lists are a hard failure when
+     * `ENFORCE_EXTENSION_LISTS` is set, and a warning carrying an identifier —
+     * never the payload — otherwise.
+     */
+    private enforceExtensionLists(complete: boolean, stage: string, correlationId?: string): void {
+        if (complete) return;
+        if (this.cbsConfig.ENFORCE_EXTENSION_LISTS) {
+            throw AggregateError.invalidExtensionListsError(
+                `Mandatory extensionList entries are absent on the ${stage} request`,
+                '3100',
+                400,
+            );
+        }
+        this.logger.warn(`Incomplete extensionLists on the ${stage} request`, { correlationId });
+    }
+
+    private hasCompleteQuoteExtensionLists(quoteRequest: TQuoteRequest): boolean {
         return !!(
             quoteRequest.to.extensionList &&
             quoteRequest.from.extensionList &&
@@ -118,16 +139,18 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
     }
 
     async receiveAndReserveTransfer(transfer: TtransferRequest): Promise<TtransferResponse> {
-        this.logger.info(`Received transfer request for ${transfer.to.idValue}`);
+        this.logger.info('Received transfer request', { transferId: transfer.transferId });
         if (transfer.to.idType != this.IdType) {
             throw AggregateError.unsupportedIdTypeError();
         }
         if (transfer.currency !== this.cbsConfig.CURRENCY) {
             throw AggregateError.unsupportedCurrencyError();
         }
-        if (!this.checkPayeeTransfersExtensionLists(transfer)) {
-            this.logger.warn('Some extensionLists are undefined; Checks Failed', transfer);
-        }
+        this.enforceExtensionLists(
+            this.hasCompletePayeeTransferExtensionLists(transfer),
+            'reserve',
+            transfer.transferId,
+        );
         const validateQuoteRes = this.validateQuote(transfer);
         if (!validateQuoteRes.result) {
             throw AggregateError.invalidQuoteError(validateQuoteRes.message.toString());
@@ -135,7 +158,7 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
         return await this.cbsClient.reserveFunds(transfer);
     }
 
-    private checkPayeeTransfersExtensionLists(transfer: TtransferRequest): boolean {
+    private hasCompletePayeeTransferExtensionLists(transfer: TtransferRequest): boolean {
         return !!(
             transfer.to.extensionList &&
             transfer.from.extensionList &&
@@ -145,33 +168,30 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
     }
 
     private validateQuote(transfer: TtransferRequest): TValidationResponse {
-        this.logger.info(`Validating quote for transfer with amount ${transfer.amount}`);
-        let result = true;
-        const message: string[] = [];
-        if (transfer.amountType === 'SEND') {
-            const checkSendAmountRes = this.checkSendAmounts(transfer);
-            if (!checkSendAmountRes.result) {
-                result = false;
-                message.push(...checkSendAmountRes.message);
-            }
-        } else if (transfer.amountType === 'RECEIVE') {
-            const checkReceiveAmounts = this.checkReceiveAmounts(transfer);
-            if (!checkReceiveAmounts.result) {
-                result = false;
-                message.push(...checkReceiveAmounts.message);
-            }
+        this.logger.info(`Validating quote for transfer ${transfer.transferId}`);
+        switch (transfer.amountType) {
+            case 'SEND':
+                return this.checkSendAmounts(transfer);
+            case 'RECEIVE':
+                return this.checkReceiveAmounts(transfer);
+            default:
+                // An unrecognised discriminant is rejected, never waved through.
+                throw AggregateError.invalidQuoteError(
+                    `Unsupported amountType "${String(transfer.amountType)}" on the inbound transfer`,
+                );
         }
-        return { result, message };
     }
 
     private checkSendAmounts(transfer: TtransferRequest): TValidationResponse {
-        this.logger.info('Validating Type Send Quote...', { transfer });
+        this.logger.info('Validating Type Send Quote', { transferId: transfer.transferId });
         let result = true;
         const message: string[] = [];
-        if (
-            parseFloat(transfer.amount) !==
-            parseFloat(transfer.quote.transferAmount) - parseFloat(transfer.quote.payeeFspCommissionAmount || '0')
-        ) {
+        const transferAmount = Money.parse(transfer.quote.transferAmount, 'quote.transferAmount');
+        const commission = Money.parseOptional(
+            transfer.quote.payeeFspCommissionAmount,
+            'quote.payeeFspCommissionAmount',
+        );
+        if (!Money.parse(transfer.amount, 'amount').equals(transferAmount.subtract(commission))) {
             result = false;
             message.push(
                 `transfer.amount ${transfer.amount} did not equal transfer.quote.transferAmount ${transfer.quote.transferAmount} minus transfer.quote.payeeFspCommissionAmount ${transfer.quote.payeeFspCommissionAmount} `,
@@ -185,9 +205,11 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
             );
         }
 
+        const fee = Money.parse(transfer.quote.payeeFspFeeAmount, 'quote.payeeFspFeeAmount');
         if (
-            parseFloat(transfer.quote.payeeReceiveAmount) !==
-            parseFloat(transfer.quote.transferAmount) - parseFloat(transfer.quote.payeeFspFeeAmount)
+            !Money.parse(transfer.quote.payeeReceiveAmount, 'quote.payeeReceiveAmount').equals(
+                transferAmount.subtract(fee),
+            )
         ) {
             result = false;
             message.push(
@@ -198,7 +220,7 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
     }
 
     private checkReceiveAmounts(transfer: TtransferRequest): TValidationResponse {
-        this.logger.info('Validating Type Receive Quote...', { transfer });
+        this.logger.info('Validating Type Receive Quote', { transferId: transfer.transferId });
         let result = true;
         const message: string[] = [];
         if (!transfer.quote.payeeFspFeeAmount || !transfer.quote.payeeReceiveAmount) {
@@ -207,19 +229,20 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
                 '5000',
             );
         }
-        if (
-            parseFloat(transfer.amount) !==
-            parseFloat(transfer.quote.transferAmount) -
-                parseFloat(transfer.quote.payeeFspCommissionAmount || '0') +
-                parseFloat(transfer.quote.payeeFspFeeAmount)
-        ) {
+        const transferAmount = Money.parse(transfer.quote.transferAmount, 'quote.transferAmount');
+        const commission = Money.parseOptional(
+            transfer.quote.payeeFspCommissionAmount,
+            'quote.payeeFspCommissionAmount',
+        );
+        const fee = Money.parse(transfer.quote.payeeFspFeeAmount, 'quote.payeeFspFeeAmount');
+        if (!Money.parse(transfer.amount, 'amount').equals(transferAmount.subtract(commission).add(fee))) {
             result = false;
             message.push(
                 `transfer.amount ${transfer.amount} is equal to transfer.quote.transferAmount ${transfer.quote.transferAmount} minus transfer.quote.payeeFspCommissionAmount || 0 ${transfer.quote.payeeFspCommissionAmount} plus transfer.quote.payeeFspFeeAmount ${transfer.quote.payeeFspFeeAmount}`,
             );
         }
 
-        if (parseFloat(transfer.quote.payeeReceiveAmount) !== parseFloat(transfer.quote.transferAmount)) {
+        if (!Money.parse(transfer.quote.payeeReceiveAmount, 'quote.payeeReceiveAmount').equals(transferAmount)) {
             result = false;
             message.push(
                 `transfer.quote.payeeReceiveAmount ${transfer.quote.payeeReceiveAmount} is equal to transfer.quote.transferAmount ${transfer.quote.transferAmount}`,
@@ -243,8 +266,11 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
     }
 
     // Payer
-    async sendMoney(transfer: TCbsSendMoneyRequest, amountType: 'SEND' | 'RECEIVE'): Promise<TCbsSendMoneyResponse> {
-        this.logger.info(`Received send money request for payer with ID ${transfer.payer.payerId}`);
+    async sendMoney(
+        transfer: TCbsSendMoneyRequest | TCbsMerchantPaymentRequest,
+        amountType: 'SEND' | 'RECEIVE',
+    ): Promise<TCbsSendMoneyResponse> {
+        this.logger.info('Received send money request', { homeTransactionId: transfer.homeTransactionId });
         if (this.cbsConfig.CURRENCY_MODE === 'single') {
             if (!!transfer.receiveCurrency && transfer.receiveCurrency !== transfer.sendCurrency) {
                 throw AggregateError.unsupportedCurrencyError('Receive Currency and Send Currency are different.');
@@ -371,7 +397,7 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
             );
         }
         if (transferRes.amountType === 'SEND') {
-            if (!(transferRes.amount === transferRes.fxQuoteResponse?.body.conversionTerms.sourceAmount.amount)) {
+            if (!amountsEqual(transferRes.amount, transferRes.fxQuoteResponse?.body.conversionTerms.sourceAmount.amount)) {
                 result = false;
                 message.push(
                     `transferRes.amount ${transferRes.amount} did not equal transferRes.fxQuotesResponse?.body.conversionTerms.sourceAmount.amount ${transferRes.fxQuoteResponse?.body.conversionTerms.sourceAmount.amount}}`,
@@ -396,7 +422,7 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
                 );
             }
         } else if (transferRes.amountType === 'RECEIVE') {
-            if (!(transferRes.amount === transferRes.fxQuoteResponse?.body.conversionTerms.targetAmount.amount)) {
+            if (!amountsEqual(transferRes.amount, transferRes.fxQuoteResponse?.body.conversionTerms.targetAmount.amount)) {
                 result = false;
                 message.push(
                     `transferRes.amount ${transferRes.amount} did not equal transferRes.fxQuotesResponse?.body.conversionTerms.targetAmount.amount ${transferRes.fxQuoteResponse?.body.conversionTerms.targetAmount.amount}`,
@@ -408,6 +434,12 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
                     `transferRes.currency ${transferRes.currency} did not equal transferRes.quoteResponse?.body.transferAmount.currency ${transferRes.quoteResponse?.body.transferAmount.currency}`,
                 );
             }
+        } else {
+            // Default to reject on an unrecognised discriminant.
+            throw SDKClientError.genericQuoteValidationError(
+                `Unsupported amountType "${String(transferRes.amountType)}" in the conversion terms`,
+                { httpCode: 500, mlCode: '4000' },
+            );
         }
         return { result, message };
     }
@@ -433,13 +465,12 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
                 ?.amount
                 ? outboundTransferRes.fxQuoteResponse?.body?.conversionTerms?.targetAmount?.amount
                 : outboundTransferRes.amount;
-            if (
-                !(
-                    parseFloat(quoteRequestAmount) ===
-                    parseFloat(quoteResponseBody.transferAmount.amount) -
-                        parseFloat(quoteResponseBody.payeeFspCommission?.amount || '0')
-                )
-            ) {
+            const transferAmount = Money.parse(quoteResponseBody.transferAmount.amount, 'quote.transferAmount');
+            const commission = Money.parseOptional(
+                quoteResponseBody.payeeFspCommission?.amount,
+                'quote.payeeFspCommission',
+            );
+            if (!Money.parse(quoteRequestAmount, 'quoteRequestAmount').equals(transferAmount.subtract(commission))) {
                 result = false;
                 message.push(
                     `outboundTransferRes.amount ${outboundTransferRes.amount} did not equal quoteResponseBody.transferAmount.amount ${quoteResponseBody.transferAmount.amount} minus quoteResponseBody.payeeFspCommission?.amount ${quoteResponseBody.payeeFspCommission?.amount}`,
@@ -452,10 +483,8 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
                 });
             }
             if (
-                !(
-                    parseFloat(quoteResponseBody.payeeReceiveAmount.amount) ===
-                    parseFloat(quoteResponseBody.transferAmount.amount) -
-                        parseFloat(quoteResponseBody.payeeFspCommission?.amount || '0')
+                !Money.parse(quoteResponseBody.payeeReceiveAmount.amount, 'quote.payeeReceiveAmount').equals(
+                    transferAmount.subtract(commission),
                 )
             ) {
                 result = false;
@@ -464,7 +493,11 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
                 );
             }
             if (
-                !(fxQuoteResponseBody?.conversionTerms.targetAmount.amount === quoteResponseBody.transferAmount.amount)
+                !fxQuoteResponseBody ||
+                !amountsEqual(
+                    fxQuoteResponseBody.conversionTerms.targetAmount.amount,
+                    quoteResponseBody.transferAmount.amount,
+                )
             ) {
                 result = false;
                 message.push(
@@ -475,12 +508,15 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
             if (!outboundTransferRes.quoteResponse) {
                 throw SDKClientError.noQuoteReturnedError();
             }
+            const transferAmount = Money.parse(quoteResponseBody.transferAmount.amount, 'quote.transferAmount');
+            const commission = Money.parseOptional(
+                quoteResponseBody.payeeFspCommission?.amount,
+                'quote.payeeFspCommission',
+            );
+            const fee = Money.parseOptional(quoteResponseBody.payeeFspFee?.amount, 'quote.payeeFspFee');
             if (
-                !(
-                    parseFloat(outboundTransferRes.amount) ===
-                    parseFloat(quoteResponseBody.transferAmount.amount) -
-                        parseFloat(quoteResponseBody.payeeFspCommission?.amount || '0') +
-                        parseFloat(quoteResponseBody.payeeFspFee?.amount || '0')
+                !Money.parse(outboundTransferRes.amount, 'amount').equals(
+                    transferAmount.subtract(commission).add(fee),
                 )
             ) {
                 result = false;
@@ -489,7 +525,10 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
                 );
             }
 
-            if (!(quoteResponseBody.payeeReceiveAmount?.amount === quoteResponseBody.transferAmount.amount)) {
+            if (
+                !quoteResponseBody.payeeReceiveAmount ||
+                !amountsEqual(quoteResponseBody.payeeReceiveAmount.amount, quoteResponseBody.transferAmount.amount)
+            ) {
                 result = false;
                 message.push(
                     `quoteResponseBody.payeeReceiveAmount?.amount ${quoteResponseBody.payeeReceiveAmount?.amount} did not equal quoteResponseBody.transferAmount.amount ${quoteResponseBody.transferAmount.amount}`,
@@ -497,9 +536,9 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
             }
             if (fxQuoteResponseBody) {
                 if (
-                    !(
-                        fxQuoteResponseBody.conversionTerms.targetAmount.amount ===
-                        quoteResponseBody.transferAmount.amount
+                    !amountsEqual(
+                        fxQuoteResponseBody.conversionTerms.targetAmount.amount,
+                        quoteResponseBody.transferAmount.amount,
                     )
                 ) {
                     result = false;
@@ -509,10 +548,14 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
                 }
             }
         } else {
-            SDKClientError.genericQuoteValidationError('Invalid amountType received', {
-                httpCode: 500,
-                mlCode: '4000',
-            });
+            // Default to reject, not accept, on an unrecognised discriminant.
+            throw SDKClientError.genericQuoteValidationError(
+                `Invalid amountType received: "${String(outboundTransferRes.amountType)}"`,
+                {
+                    httpCode: 500,
+                    mlCode: '4000',
+                },
+            );
         }
         return { result, message };
     }
@@ -522,75 +565,97 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
         homeTransactionId: string | undefined,
     ): TCbsSendMoneyResponse {
         this.logger.info(`Getting response for transfer with Id ${transfer.transferId}`);
+        // A missing monetary field is a failure, never a placeholder string the
+        // customer is shown in place of an amount.
+        const sendAmount = this.requireField(
+            transfer.fxQuoteResponse?.body.conversionTerms.sourceAmount.amount ?? transfer.amount,
+            'sendAmount',
+        );
+        const sendCurrency = this.requireField(
+            transfer.fxQuoteResponse?.body.conversionTerms.sourceAmount.currency ?? transfer.currency,
+            'sendCurrency',
+        );
+        const receiveAmount = this.requireField(
+            transfer.quoteResponse?.body.payeeReceiveAmount?.amount,
+            'receiveAmount',
+        );
+        const receiveCurrency = this.requireField(
+            transfer.fxQuoteResponse?.body.conversionTerms.targetAmount.currency ??
+                (this.cbsConfig.CURRENCY_MODE === 'single' ? transfer.currency : undefined),
+            'receiveCurrency',
+        );
+        const transactionId = this.requireField(transfer.transferId, 'transactionId');
+
         return {
             payeeDetails: {
                 idType: transfer.to.idType,
                 idValue: transfer.to.idValue,
-                fspId: transfer.to.fspId !== undefined ? transfer.to.fspId : 'No FSP ID Returned',
+                fspId: transfer.to.fspId !== undefined ? transfer.to.fspId : '',
                 name:
                     transfer.getPartiesResponse?.body.party.name !== undefined
                         ? transfer.getPartiesResponse?.body.party.name
                         : '',
                 fspLEI: this.cbsConfig.LEI,
             },
-            sendAmount:
-                transfer.fxQuoteResponse?.body.conversionTerms.sourceAmount.amount !== undefined
-                    ? transfer.fxQuoteResponse.body.conversionTerms.sourceAmount.amount
-                    : transfer.amount !== undefined
-                      ? transfer.amount
-                      : 'No send amount ',
-            sendCurrency:
-                transfer.fxQuoteResponse?.body.conversionTerms.sourceAmount.currency !== undefined
-                    ? transfer.fxQuoteResponse.body.conversionTerms.sourceAmount.currency
-                    : transfer.currency !== undefined
-                      ? transfer.currency
-                      : 'No send currency ',
-            receiveAmount:
-                transfer.quoteResponse?.body.payeeReceiveAmount?.amount !== undefined
-                    ? transfer.quoteResponse.body.payeeReceiveAmount.amount
-                    : 'No payee receive amount',
-            receiveCurrency:
-                transfer.fxQuoteResponse?.body.conversionTerms.targetAmount.currency !== undefined
-                    ? transfer.fxQuoteResponse?.body.conversionTerms.targetAmount.currency
-                    : this.cbsConfig.CURRENCY_MODE === 'single' && transfer.currency !== undefined
-                      ? transfer.currency
-                      : 'No Currency returned from Mojaloop Connector',
+            sendAmount: normaliseAmount(sendAmount, 'sendAmount'),
+            sendCurrency: sendCurrency,
+            receiveAmount: normaliseAmount(receiveAmount, 'receiveAmount'),
+            receiveCurrency: receiveCurrency,
             targetFees: this.getQuoteCharges(transfer),
             sourceFees: this.getFxQuoteResponseCharges(transfer),
-            transactionId: transfer.transferId !== undefined ? transfer.transferId : 'No transferId returned',
-            homeTransactionId: homeTransactionId ? homeTransactionId : 'undefined',
+            transactionId: transactionId,
+            homeTransactionId: homeTransactionId ?? '',
         };
     }
 
+    private requireField(value: string | undefined, field: string): string {
+        if (value === undefined || value === '') {
+            throw SDKClientError.genericQuoteValidationError(
+                `Scheme adapter response is missing a value for ${field}`,
+                { httpCode: 500, mlCode: '3200' },
+            );
+        }
+        return value;
+    }
+
     private getQuoteCharges(transferRes: TSDKOutboundTransferResponse): string {
-        return parseFloat(transferRes.quoteResponse?.body.payeeFspFee?.amount ?? '0').toString();
+        return Money.parseOptional(transferRes.quoteResponse?.body.payeeFspFee?.amount, 'payeeFspFee').toString();
     }
 
     private getFxQuoteResponseCharges(data: TSDKOutboundTransferResponse): string {
-        if (data.fxQuoteResponse && data.fxQuoteResponse.body.conversionTerms.charges) {
-            return data.fxQuoteResponse.body.conversionTerms.charges
-                .reduce((total, charge) => {
-                    return total + parseFloat(charge.sourceAmount !== undefined ? charge.sourceAmount.amount : '0');
-                }, 0)
-                .toString();
-        }
-        return '0';
+        const charges = data.fxQuoteResponse?.body.conversionTerms.charges;
+        if (!charges) return '0';
+        return sumAmounts(
+            charges.map((charge) => charge.sourceAmount?.amount),
+            'conversionTerms.charges.sourceAmount',
+        );
     }
 
     private async getTSDKOutboundTransferRequest(
         transfer: TCbsSendMoneyRequest | TCbsMerchantPaymentRequest,
         amountType: 'SEND' | 'RECEIVE',
     ): Promise<TSDKOutboundTransferRequest> {
+        const currency = amountType === 'SEND' ? transfer.sendCurrency : transfer.receiveCurrency;
+        if (!currency) {
+            throw AggregateError.unsupportedCurrencyError(
+                `No ${amountType === 'SEND' ? 'sendCurrency' : 'receiveCurrency'} supplied for an ${amountType} transfer`,
+            );
+        }
+        const rawAmount = 'sendAmount' in transfer ? transfer.sendAmount : transfer.receiveAmount;
+        const extensions = this.getOutboundTransferExtensionList(transfer);
         return {
             homeTransactionId: transfer.homeTransactionId !== undefined ? transfer.homeTransactionId : '',
             from: {
                 idType: this.cbsConfig.SUPPORTED_ID_TYPE,
                 idValue: transfer.payer.payerId,
                 fspId: this.cbsConfig.FSP_ID,
+                // Structured name parts are forwarded only when the caller supplies
+                // them. The display name is never copied into all three, which would
+                // corrupt counterparty sanctions screening.
                 displayName: transfer.payer.name,
-                firstName: transfer.payer.name,
-                middleName: transfer.payer.name,
-                lastName: transfer.payer.name,
+                ...(transfer.payer.firstName !== undefined ? { firstName: transfer.payer.firstName } : {}),
+                ...(transfer.payer.middleName !== undefined ? { middleName: transfer.payer.middleName } : {}),
+                ...(transfer.payer.lastName !== undefined ? { lastName: transfer.payer.lastName } : {}),
                 supportedCurrencies: [this.cbsConfig.CURRENCY],
             },
             to: {
@@ -599,47 +664,44 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
                 idSubValue: transfer.subId
             },
             amountType: amountType,
-            currency: amountType === 'SEND' ? transfer.sendCurrency : transfer.receiveCurrency,
-            amount: 'sendAmount' in transfer ? transfer.sendAmount : transfer.receiveAmount,
+            currency: currency,
+            // Normalised to the canonical Mojaloop money grammar before it leaves
+            // the connector; a malformed amount is rejected here, not downstream.
+            amount: normaliseAmount(rawAmount, amountType === 'SEND' ? 'sendAmount' : 'receiveAmount'),
             transactionType: transfer.transactionType,
-            quoteRequestExtensions: this.getOutboundTransferExtensionList(transfer),
-            transferRequestExtensions: this.getOutboundTransferExtensionList(transfer),
+            quoteRequestExtensions: extensions,
+            transferRequestExtensions: extensions,
         };
     }
 
+    /**
+     * Builds the ISO 20022 extension list. Every entry is emitted independently,
+     * so an absent date and place of birth no longer discards the debtor name and
+     * the purpose code along with it.
+     */
     private getOutboundTransferExtensionList(
         sendMoneyRequestPayload: TCbsSendMoneyRequest | TCbsMerchantPaymentRequest,
     ): TPayerExtensionListEntry[] | undefined {
-        if (sendMoneyRequestPayload.payer.DateAndPlaceOfBirth) {
-            return [
-                {
-                    key: 'CdtTrfTxInf.Dbtr.Id.PrvtId.DtAndPlcOfBirth.BirthDt',
-                    value: sendMoneyRequestPayload.payer.DateAndPlaceOfBirth.BirthDt,
-                },
+        const entries: TPayerExtensionListEntry[] = [];
+        const birth = sendMoneyRequestPayload.payer.DateAndPlaceOfBirth;
+        if (birth) {
+            entries.push(
+                { key: 'CdtTrfTxInf.Dbtr.Id.PrvtId.DtAndPlcOfBirth.BirthDt', value: birth.BirthDt },
                 {
                     key: 'CdtTrfTxInf.Dbtr.Id.PrvtId.DtAndPlcOfBirth.PrvcOfBirth',
-                    value: sendMoneyRequestPayload.payer.DateAndPlaceOfBirth.PrvcOfBirth
-                        ? sendMoneyRequestPayload.payer.DateAndPlaceOfBirth.PrvcOfBirth
-                        : 'Not defined',
+                    value: birth.PrvcOfBirth ? birth.PrvcOfBirth : 'Not defined',
                 },
-                {
-                    key: 'CdtTrfTxInf.Dbtr.Id.PrvtId.DtAndPlcOfBirth.CityOfBirth',
-                    value: sendMoneyRequestPayload.payer.DateAndPlaceOfBirth.CityOfBirth,
-                },
-                {
-                    key: 'CdtTrfTxInf.Dbtr.Id.PrvtId.DtAndPlcOfBirth.CtryOfBirth',
-                    value: sendMoneyRequestPayload.payer.DateAndPlaceOfBirth.CtryOfBirth,
-                },
-                {
-                    key: 'CdtTrfTxInf.Dbtr.Nm',
-                    value: sendMoneyRequestPayload.payer.name,
-                },
-                {
-                    key: 'CdtTrfTxInf.Purp.Cd',
-                    value: sendMoneyRequestPayload.purposeCode,
-                },
-            ];
+                { key: 'CdtTrfTxInf.Dbtr.Id.PrvtId.DtAndPlcOfBirth.CityOfBirth', value: birth.CityOfBirth },
+                { key: 'CdtTrfTxInf.Dbtr.Id.PrvtId.DtAndPlcOfBirth.CtryOfBirth', value: birth.CtryOfBirth },
+            );
         }
+        if (sendMoneyRequestPayload.payer.name) {
+            entries.push({ key: 'CdtTrfTxInf.Dbtr.Nm', value: sendMoneyRequestPayload.payer.name });
+        }
+        if (sendMoneyRequestPayload.purposeCode) {
+            entries.push({ key: 'CdtTrfTxInf.Purp.Cd', value: sendMoneyRequestPayload.purposeCode });
+        }
+        return entries.length > 0 ? entries : undefined;
     }
 
     async updateSendMoney(
@@ -658,15 +720,56 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
                 transferId: transferId,
             };
         } catch (error: unknown) {
-            if (isAxiosLikeError(error)) {
-                await this.cbsClient.handleRefund(updateSendMoneyDeps, transferId, error.response.data);
-            }
+            const outcome = await this.resolveFailedCommit(updateSendMoneyDeps, transferId, error);
             throw AggregateError.updateSendMoneyFailedError(
-                `Committing Payment with homeTransactionId ${updateSendMoneyDeps.homeTransactionId} failed. Message ${JSON.stringify(error)}. If payment failed in the switch, a refund was triggered.`,
+                `Committing payment with homeTransactionId ${updateSendMoneyDeps.homeTransactionId} failed. ${outcome}`,
                 '2000',
                 500,
             );
         }
+    }
+
+    /**
+     * Decides what a failed commit means and acts on it.
+     *
+     * A failure bearing an upstream response is determinate: the switch rejected
+     * the transfer and the reservation is refunded. A failure bearing none — a
+     * socket timeout, a connection reset — is indeterminate, so the transfer is
+     * interrogated before anything is refunded. The message returned reports what
+     * actually happened, rather than asserting a refund unconditionally.
+     */
+    private async resolveFailedCommit(
+        updateSendMoneyDeps: TCBSUpdateSendMoneyRequest,
+        transferId: string,
+        error: unknown,
+    ): Promise<string> {
+        if (isAxiosLikeError(error)) {
+            await this.cbsClient.handleRefund(updateSendMoneyDeps, transferId, error.response.data);
+            return 'The switch rejected the transfer and a refund was triggered.';
+        }
+
+        this.logger.warn('Indeterminate commit outcome; reconciling against the switch', { transferId });
+        let state: string | undefined;
+        try {
+            const transfer = await this.sdkClient.getTransfers(transferId);
+            state = transfer.currentState;
+        } catch (reconciliationError: unknown) {
+            this.logger.error('Reconciliation of an indeterminate transfer failed', {
+                transferId,
+                message: (reconciliationError as Error)?.message,
+            });
+            return 'The outcome is indeterminate and could not be reconciled with the switch. No refund was triggered; resolve this transfer manually.';
+        }
+
+        if (state === 'COMPLETED') {
+            this.logger.info('Indeterminate commit reconciled as completed', { transferId });
+            return 'The transfer completed in the switch despite the error. No refund was triggered.';
+        }
+
+        await this.cbsClient.handleRefund(updateSendMoneyDeps, transferId, {
+            transferState: state,
+        } as unknown as TtransferErrorResponse);
+        return `The transfer is in state ${state ?? 'UNKNOWN'} in the switch and a refund was triggered.`;
     }
 
     async getTransfers(transferId: string): Promise<TGetTransfersResponse> {
@@ -676,13 +779,13 @@ export class DFSPCoreConnectorAggregate<D> implements IDFSPCoreConnectorAggregat
     }
 
     async postAccounts(accounts: TAccountCreationRequest): Promise<TAccountCreationResponse> {
-        this.logger.debug(`Adding accounts`, accounts);
+        this.logger.debug('Adding accounts', { count: accounts.length });
         const res = await this.sdkClient.postAccounts(accounts);
         return res;
     }
 
     async deleteAccounts(id: string, idType: string): Promise<void> {
-        this.logger.debug(`Deleting account`, { Type: idType, Id: id });
+        this.logger.debug('Deleting account', { Type: idType });
         if (!idType || !id) {
             throw AggregateError.idAndIdTypeUndefinedError(
                 'Id Type and ID not defined at DELETE /accounts',

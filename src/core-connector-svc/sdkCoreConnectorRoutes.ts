@@ -65,7 +65,7 @@ export class SDKCoreConnectorRoutes<D> extends BaseRoutes {
             const Id = params['idValue'] as string;
             const IdType = params['idType'] as string;
             const subIdValue = 'idSubValue' in params ? (params['idSubValue'] as string) : undefined;
-            this.logger.info(`Get party for ${IdType} ${Id} ${subIdValue}`);
+            this.logger.info(`Get party for idType ${IdType}`);
             const result = await this.aggregate.getParties(Id,IdType, subIdValue);
             return this.handleResponse(result, h);
         } catch (error) {
@@ -76,7 +76,7 @@ export class SDKCoreConnectorRoutes<D> extends BaseRoutes {
     protected async quoteRequests(context: Context, request: Request, h: ResponseToolkit) {
         try {
             const quoteRequest = request.payload as TQuoteRequest;
-            this.logger.info(`Quote request ${quoteRequest}`);
+            this.logger.info('Quote request received', { transactionId: quoteRequest.transactionId });
             const quote = await this.aggregate.quoteRequest(quoteRequest);
             return this.handleResponse(quote, h);
         } catch (error: unknown) {
@@ -87,7 +87,7 @@ export class SDKCoreConnectorRoutes<D> extends BaseRoutes {
     protected async transfers(context: Context, request: Request, h: ResponseToolkit) {
         const transfer = request.payload as TtransferRequest;
         try {
-            this.logger.info(`Transfer Payload ${transfer}`);
+            this.logger.info('Reserve transfer request received', { transferId: transfer.transferId });
             const result = await this.aggregate.receiveAndReserveTransfer(transfer);
             return this.handleResponse(result, h, 200);
         } catch (error: unknown) {
@@ -100,8 +100,10 @@ export class SDKCoreConnectorRoutes<D> extends BaseRoutes {
         const { params } = context.request;
         const transferId = params['transferId'] as string;
         try{
-            this.logger.info(`Transfers ${transferNotificatioPayload}`);
-            this.logger.info(`Transfer Id ${transferId}`);
+            this.logger.info('Transfer patch notification received', {
+                transferId,
+                currentState: transferNotificatioPayload.currentState,
+            });
             const result = await this.aggregate.updateAndCommitTransferOnPatchNotification(transferNotificatioPayload, transferId);
             return this.handleResponse(result,h);
         }catch(error: unknown){

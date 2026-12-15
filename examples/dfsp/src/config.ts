@@ -36,8 +36,8 @@ export const config = Convict<IConnectorConfigSchema<TBlueBankConfig, never>>({
             env: 'DFSP_SERVER_PORT',
         },
         MODE: {
-            doc: 'Core Connector Mode. dfsp or fxp',
-            format: String,
+            doc: 'Core Connector Mode. A typo must fail start-up, not pick a mode.',
+            format: ['dfsp', 'fxp'],
             default: null, // required
             env: 'MODE',
         },
@@ -50,10 +50,22 @@ export const config = Convict<IConnectorConfigSchema<TBlueBankConfig, never>>({
             env: 'SDK_BASE_URL',
         },
         HTTP_TIMEOUT: {
-            doc: 'Http Timeout',
+            doc: 'Per-request timeout against the scheme adapter, in ms',
             format: Number,
             default: 10000,
             env: 'HTTP_TIMEOUT',
+        },
+        WAIT_TIME: {
+            doc: 'Base retry back-off against the scheme adapter, in ms',
+            format: Number,
+            default: 250,
+            env: 'WAIT_TIME',
+        },
+        TRANSACTION_EXECUTION_RETRIES: {
+            doc: 'Retry attempts beyond the first, for retryable failures only',
+            format: Number,
+            default: 3,
+            env: 'TRANSACTION_EXECUTION_RETRIES',
         },
     },
     cbs: {
@@ -82,10 +94,16 @@ export const config = Convict<IConnectorConfigSchema<TBlueBankConfig, never>>({
             env: 'SUPPORTED_ID_TYPE',
         },
         CURRENCY_MODE: {
-            doc: 'CURRENCY_MODE',
-            format: String,
+            doc: 'single or multiple. A typo must fail start-up, not change settlement behaviour.',
+            format: ['single', 'multiple'],
             default: null, // required
             env: 'CURRENCY_MODE',
+        },
+        ENFORCE_EXTENSION_LISTS: {
+            doc: 'Reject a quote or reserve request whose extensionLists are incomplete',
+            format: Boolean,
+            default: false,
+            env: 'ENFORCE_EXTENSION_LISTS',
         },
         config: {
             // Change this to your variables

@@ -28,3 +28,7 @@ optionally within square brackets <email>.
 export * from './Service';
 export * from './dfspCoreConnectorRoutes';
 export * from './sdkCoreConnectorRoutes';
+export * from './fxpCoreConnectorRoutes';
+export * from './BaseRoutes';
+export * from './healthCheck';
+export * from './errors';

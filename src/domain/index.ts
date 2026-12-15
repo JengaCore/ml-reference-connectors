@@ -29,3 +29,5 @@ export * from './interfaces';
 export * from './CBSClient';
 export * from './SDKClient';
 export * from './FXPClient';
+export * from './money';
+export * from './resilience';
