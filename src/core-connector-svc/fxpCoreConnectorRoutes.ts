@@ -62,7 +62,7 @@ export class FXPCoreConnectorRoutes<F> extends BaseRoutes {
     protected async fxQuote(context: Context, request: Request, h: ResponseToolkit){
         const fxQuoteReq = request.payload as TFxQuoteRequest;
         try{
-            this.logger.info(`fxQuote request ${fxQuoteReq}`);
+            this.logger.info('fxQuote request', { conversionRequestId: fxQuoteReq.conversionRequestId });
             const result = await this.aggregate.getFxQuote(fxQuoteReq);
             return this.handleResponse(result,h,200);
         }catch(error: unknown){
@@ -73,7 +73,7 @@ export class FXPCoreConnectorRoutes<F> extends BaseRoutes {
     protected async confirmFxTransfer(context: Context, request: Request, h: ResponseToolkit){
         const fxTransferConfirmReq = request.payload as TConfirmFxTransferRequest;
         try{
-            this.logger.info(`fxTransfer request ${fxTransferConfirmReq}`);
+            this.logger.info('fxTransfer request', { commitRequestId: fxTransferConfirmReq.commitRequestId });
             const result = await this.aggregate.confirmFxTransfer(fxTransferConfirmReq);
             return this.handleResponse(result,h,200);
         }catch(error: unknown){
@@ -85,9 +85,10 @@ export class FXPCoreConnectorRoutes<F> extends BaseRoutes {
         const fxNotifyTransferStateReq = request.payload as TNotifyFxTransferStateRequest;
         const commitRequestId = context.request.params.commitRequestId as string;
         try{
-            this.logger.info(`fxTransfer Notification request ${fxNotifyTransferStateReq}`);
-            const result = await this.aggregate.notifyFxTransferState(fxNotifyTransferStateReq, commitRequestId);
-            return this.handleResponse(result,h,200);
+            this.logger.info('fxTransfer notification request', { commitRequestId });
+            await this.aggregate.notifyFxTransferState(fxNotifyTransferStateReq, commitRequestId);
+            // The FXP backend API describes a bodiless 200 here.
+            return h.response().code(200);
         }catch(error: unknown){
             return this.handleError(error, h);
         }

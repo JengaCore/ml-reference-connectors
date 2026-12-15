@@ -162,4 +162,8 @@ export class AggregateError extends BasicError {
     static genericQuoteError(message: string, mlCode: string, httpCode: number){
         return new AggregateError(message, { mlCode, httpCode });
     }
+
+    static invalidRequestError(message: string){
+        return new AggregateError(message, { mlCode: '3100', httpCode: 400 });
+    }
 }

@@ -49,6 +49,13 @@ export class SDKClientError extends BasicError {
         });
     }
 
+    static invalidSchemeAdapterResponseError(message: string) {
+        return new SDKClientError(message, {
+            httpCode: 500,
+            mlCode: '2000',
+        });
+    }
+
     static noQuoteReturnedError() {
         return new SDKClientError('Quote response is not defined', {
             httpCode: 500,

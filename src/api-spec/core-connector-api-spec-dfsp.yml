@@ -810,75 +810,123 @@ components:
       pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[1-7][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$|^[0-9A-HJKMNP-TV-Z]{26}$
       description: Identifier that correlates all messages of the same sequence. The supported identifiers formats are for lowercase [UUID](https://datatracker.ietf.org/doc/html/rfc9562) and uppercase [ULID](https://github.com/ulid/spec)
       example: b51ec534-ee48-4575-b6a9-ead2955b8069
+    money:
+      title: money
+      type: string
+      description: >-
+        A non-negative decimal amount. Up to eighteen integer digits and four
+        fractional digits, which is the range the Mojaloop money grammar admits.
+        Trailing fractional zeroes are accepted and normalised away before the
+        value is forwarded to the scheme adapter.
+      pattern: ^(0|[1-9][0-9]{0,17})(\.[0-9]{1,4})?$
+      maxLength: 23
+      example: "150.00"
+    purposeCode:
+      title: purposeCode
+      type: string
+      description: >-
+        An ISO 20022 External Purpose code, copied verbatim into the
+        CdtTrfTxInf.Purp.Cd extension.
+      pattern: ^[A-Z0-9]{4}$
+      minLength: 4
+      maxLength: 4
+      example: "MP2P"
+    transferTransactionType:
+      title: transferTransactionType
+      type: string
+      enum:
+        - TRANSFER
+      example: "TRANSFER"
+    homeTransactionId:
+      title: homeTransactionId
+      type: string
+      minLength: 1
+      maxLength: 128
+      example: "HTX123456789"
+    partyName:
+      title: partyName
+      type: string
+      minLength: 1
+      maxLength: 128
+      example: "John Doe"
+    payerRequest:
+      title: payerRequest
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          $ref: '#/components/schemas/partyName'
+        payerId:
+          $ref: '#/components/schemas/PartyIdentifier'
+        firstName:
+          $ref: '#/components/schemas/partyName'
+        middleName:
+          $ref: '#/components/schemas/partyName'
+        lastName:
+          $ref: '#/components/schemas/partyName'
+        DateAndPlaceOfBirth:
+          type: object
+          additionalProperties: false
+          properties:
+            BirthDt:
+              type: string
+              minLength: 1
+              maxLength: 32
+              example: "20-09-2001"
+            PrvcOfBirth:
+              type: string
+              minLength: 1
+              maxLength: 128
+              example: "ProvinceOfBirth"
+            CityOfBirth:
+              type: string
+              minLength: 1
+              maxLength: 128
+              example: "Lilongwe"
+            CtryOfBirth:
+              type: string
+              minLength: 1
+              maxLength: 128
+              example: "Malawi"
+          required:
+            - BirthDt
+            - CityOfBirth
+            - CtryOfBirth
+      required:
+        - name
+        - payerId
     merchantPaymentRequest:
       type: object
+      additionalProperties: false
       properties:
         homeTransactionId:
-          type: string
-          example: "HTX123456789"
+          $ref: '#/components/schemas/homeTransactionId'
         subId:
-          type: string
-          example: "dfspa"
+          $ref: '#/components/schemas/PartySubIdOrType'
         payeeId:
-          type: string
-          example: "16135551212"
+          $ref: '#/components/schemas/PartyIdentifier'
         payeeIdType:
-          type: string
-          example: "MSISDN"
+          $ref: '#/components/schemas/PartyIdType'
         sendCurrency:
-          type: string
-          example: "UGX"
+          $ref: '#/components/schemas/Currency'
         receiveAmount:
-          type: string
-          example: "150.00"
+          $ref: '#/components/schemas/money'
         receiveCurrency:
-          type: string
-          example: "KES"
+          $ref: '#/components/schemas/Currency'
         purposeCode:
-          type: string 
-          example: "MP2P"
+          $ref: '#/components/schemas/purposeCode'
         transactionType:
-          type: string
-          example: "TRANSFER"
+          $ref: '#/components/schemas/transferTransactionType'
         payer:
-          type: object
-          properties:
-            name:
-              type: string
-              example: "John Doe"
-            payerId:
-              type: string
-              example: "9876543210"
-            DateAndPlaceOfBirth:
-              type: object
-              properties:
-                BirthDt:
-                  type: string
-                  example: "20-09-2001"
-                PrvcOfBirth:
-                  type: string
-                  example: "ProvinceOfBirth"
-                CityOfBirth:
-                  type: string
-                  example: "Lilongwe"
-                CtryOfBirth:
-                  type: string
-                  example: "Malawi"
-              required:
-                - BirthDt
-                - CityOfBirth
-                - CtryOfBirth
-          required:
-            - name
-            - payerId
+          $ref: '#/components/schemas/payerRequest'
       required:
         - payeeId
         - payeeIdType
         - sendCurrency
+        - receiveAmount
         - receiveCurrency
         - transactionType
         - payer
-      
 
     merchantPaymentResponse:
       type: object
@@ -971,62 +1019,28 @@ components:
           example: "42fdb186-2a36-46f1-9be9-8989a9e0aeb4"
     sendMoneyRequest:
       type: object
+      additionalProperties: false
       properties:
         homeTransactionId:
-          type: string
-          example: "HTX123456789"
+          $ref: '#/components/schemas/homeTransactionId'
         subId:
-          type: string
-          example: "dfspA"
+          $ref: '#/components/schemas/PartySubIdOrType'
         payeeId:
-          type: string
-          example: "16135551212"
+          $ref: '#/components/schemas/PartyIdentifier'
         payeeIdType:
-          type: string
-          example: "MSISDN"
+          $ref: '#/components/schemas/PartyIdType'
         sendAmount:
-          type: string
-          example: "150.00"
+          $ref: '#/components/schemas/money'
         sendCurrency:
-          type: string
-          example: "UGX"
+          $ref: '#/components/schemas/Currency'
+        receiveCurrency:
+          $ref: '#/components/schemas/Currency'
         purposeCode:
-          type: string 
-          example: "MP2P"
+          $ref: '#/components/schemas/purposeCode'
         transactionType:
-          type: string
-          example: "TRANSFER"
+          $ref: '#/components/schemas/transferTransactionType'
         payer:
-          type: object
-          properties:
-            name:
-              type: string
-              example: "John Doe"
-            payerId:
-              type: string
-              example: "9876543210"
-            DateAndPlaceOfBirth:
-              type: object
-              properties:
-                BirthDt:
-                  type: string
-                  example: "20-09-2001"
-                PrvcOfBirth:
-                  type: string
-                  example: "ProvinceOfBirth"
-                CityOfBirth:
-                  type: string
-                  example: "Lilongwe"
-                CtryOfBirth:
-                  type: string
-                  example: "Malawi"
-              required:
-                - BirthDt
-                - CityOfBirth
-                - CtryOfBirth
-          required:
-            - name
-            - payerId
+          $ref: '#/components/schemas/payerRequest'
       required:
         - payeeId
         - payeeIdType
@@ -1037,12 +1051,12 @@ components:
 
     ConfirmSendMoney:
       type: object
+      additionalProperties: false
       properties:
         acceptQuote:
           type: boolean
         homeTransactionId:
-          type: string
-          example: "HTX123456789"
+          $ref: '#/components/schemas/homeTransactionId'
       required:
         - acceptQuote
         - homeTransactionId

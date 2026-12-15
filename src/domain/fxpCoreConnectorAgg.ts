@@ -9,10 +9,10 @@ export class FXPCoreConnectorAggregate<F> implements IFxpCoreConnectorAgg<F> {
     ){}
 
     async getFxQuote(deps: TFxQuoteRequest): Promise<TFxQuoteResponse> {
-        this.logger.info(`Calculating quote for fxQuote ${deps}`); 
-        this.checkQuoteAndAmountType(deps); 
+        this.logger.info('Calculating fxQuote', { conversionRequestId: deps.conversionRequestId });
+        this.checkQuoteAndAmountType(deps);
         const fxQuote = await this.fxpClient.getFxQuote(deps);
-        this.logger.info(`fxQuote response ${fxQuote}`);
+        this.logger.info('fxQuote computed', { conversionRequestId: deps.conversionRequestId });
         return fxQuote;
     }
 
@@ -29,16 +29,26 @@ export class FXPCoreConnectorAggregate<F> implements IFxpCoreConnectorAgg<F> {
     }
 
     async confirmFxTransfer(deps: TConfirmFxTransferRequest): Promise<TConfirmFxTransferResponse> {
-        this.logger.info(`Confirming fxQuote for fxTransfer ${deps}`);
+        this.logger.info('Confirming fxTransfer', { commitRequestId: deps.commitRequestId });
         const transferConfirmation = await this.fxpClient.confirmFxTransfer(deps);
-        this.logger.info(`fxTransfer response ${transferConfirmation}`);
+        this.logger.info('fxTransfer confirmed', { commitRequestId: deps.commitRequestId });
         return transferConfirmation;
     }
 
-   async notifyFxTransferState(deps: TNotifyFxTransferStateRequest, commitRequestId: string): Promise<TNotifyFxTransferStateResponse> {
-        this.logger.info(`Recieved fxTransfer Notification ${deps}`);
+    /**
+     * Relays a commit notification to the FXP backend.
+     *
+     * The backend answers a bodiless 200, so this produces no value and the
+     * route answers 200 with no content deliberately.
+     */
+    async notifyFxTransferState(
+        deps: TNotifyFxTransferStateRequest,
+        commitRequestId: string,
+    ): Promise<TNotifyFxTransferStateResponse> {
+        this.logger.info('Received fxTransfer notification', { commitRequestId });
         await this.fxpClient.notifyFxTransferState(deps, commitRequestId);
-        this.logger.info(`fxTransfer notification passed to fxpBackend ${deps}`);
+        this.logger.info('fxTransfer notification passed to the FXP backend', { commitRequestId });
+        return;
     }
 
 }

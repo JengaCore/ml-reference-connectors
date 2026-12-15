@@ -28,6 +28,10 @@
 
 import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse } from 'axios';
 import { IHTTPClient, ILogger, THttpClientDeps, THttpRequestOptions, THttpResponse, TJson } from '../../domain';
+import { outboundTraceHeaders } from '../requestContext';
+import { metrics } from '../metrics';
+
+type TTimedConfig = AxiosRequestConfig & { startedAt?: number };
 
 export class AxiosHTTPClient implements IHTTPClient {
     private readonly axios: AxiosInstance;
@@ -36,6 +40,41 @@ export class AxiosHTTPClient implements IHTTPClient {
     constructor(deps: THttpClientDeps) {
         this.axios = axios.create(deps.options); // todo: move to deps
         this.logger = deps.logger.child({ context: this.constructor.name });
+        // Carry the request's trace context across the hop, so a customer
+        // complaint can be threaded to a CBS call and a switch transfer.
+        this.axios.interceptors.request.use((config) => {
+            const headers = outboundTraceHeaders();
+            for (const [key, value] of Object.entries(headers)) {
+                config.headers.set(key, value);
+            }
+            (config as TTimedConfig).startedAt = Date.now();
+            return config;
+        });
+        this.axios.interceptors.response.use(
+            (response) => {
+                this.observe(response.config as TTimedConfig, 'success');
+                return response;
+            },
+            (error) => {
+                this.observe(error?.config as TTimedConfig | undefined, 'failure');
+                return Promise.reject(error);
+            },
+        );
+    }
+
+    private observe(config: TTimedConfig | undefined, outcome: 'success' | 'failure'): void {
+        const elapsed = config?.startedAt === undefined ? 0 : Date.now() - config.startedAt;
+        metrics.observeDownstream(this.dependencyOf(config?.url), outcome, elapsed);
+    }
+
+    /** Groups metrics by host, never by full URL, so ids do not mint series. */
+    private dependencyOf(url: string | undefined): string {
+        if (!url) return 'unknown';
+        try {
+            return new URL(url).host;
+        } catch {
+            return 'unknown';
+        }
     }
 
     async get<R = unknown>(url: string, options?: THttpRequestOptions): Promise<THttpResponse<R>> {
@@ -72,7 +111,9 @@ export class AxiosHTTPClient implements IHTTPClient {
             data,
             statusCode: status,
         });
-        this.logger.debug('Received response:', json);
+        // The body is never logged: CBS and scheme-adapter payloads carry account
+        // numbers, customer references and party details.
+        this.logger.debug('Received response', { statusCode: status, url: rawResponse.config?.url });
         return json;
     }
 }

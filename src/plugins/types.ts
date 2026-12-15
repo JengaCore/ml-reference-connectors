@@ -1,6 +1,10 @@
 import { LoggingPluginOptions } from './loggingPlugin';
 
 export type ReqAppState = {
+    trace?: {
+        traceparent: string;
+        correlationId: string;
+    };
     context: {
         id: string;
         remoteAddress: string;

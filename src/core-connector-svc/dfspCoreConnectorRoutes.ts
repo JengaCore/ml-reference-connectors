@@ -30,7 +30,11 @@ import { IDFSPCoreConnectorAggregate, ILogger, TAccountCreationRequest } from '.
 import { Request, ResponseToolkit } from '@hapi/hapi';
 import { Context } from 'openapi-backend';
 import { BaseRoutes } from './BaseRoutes';
-import { TCbsSendMoneyRequest, TCBSUpdateSendMoneyRequest } from 'src/domain/CBSClient';
+import {
+    parseMerchantPaymentRequest,
+    parseSendMoneyRequest,
+    parseUpdateSendMoneyRequest,
+} from '../domain/CBSClient';
 
 export class DFSPCoreConnectorRoutes<D> extends BaseRoutes {
     protected readonly aggregate: IDFSPCoreConnectorAggregate<D>;
@@ -65,9 +69,10 @@ export class DFSPCoreConnectorRoutes<D> extends BaseRoutes {
     }
 
     protected async initiateTransfer(context: Context, request: Request, h: ResponseToolkit) {
-        const transfer = request.payload as TCbsSendMoneyRequest ;
-        this.logger.debug(`Transfer request ${transfer}`);
         try {
+            // Parsed, not asserted: what follows has been examined.
+            const transfer = parseSendMoneyRequest(request.payload);
+            this.logger.debug('Send money request received', { homeTransactionId: transfer.homeTransactionId });
             const result = await this.aggregate.sendMoney(transfer,"SEND");
             return this.handleResponse(result, h);
         } catch (error: unknown) {
@@ -77,9 +82,9 @@ export class DFSPCoreConnectorRoutes<D> extends BaseRoutes {
 
     protected async updateInitiatedTransfer(context: Context, request: Request, h: ResponseToolkit) {
         const { params } = context.request;
-        const transferAccept = request.payload as TCBSUpdateSendMoneyRequest ;
-        this.logger.debug(`Transfer request ${transferAccept} with id ${params.transferId}`);
+        this.logger.debug('Send money update received', { transferId: params.transferId });
         try {
+            const transferAccept = parseUpdateSendMoneyRequest(request.payload);
             const updateTransferRes = await this.aggregate.updateSendMoney(
                 transferAccept,
                 params.transferId as string,
@@ -91,9 +96,9 @@ export class DFSPCoreConnectorRoutes<D> extends BaseRoutes {
     }
 
     protected async initiateMerchantPayment(context: Context, request: Request, h: ResponseToolkit) {
-        const transfer = request.payload as TCbsSendMoneyRequest;
-        this.logger.debug(`Transfer request ${transfer}`);
         try {
+            const transfer = parseMerchantPaymentRequest(request.payload);
+            this.logger.debug('Merchant payment request received', { homeTransactionId: transfer.homeTransactionId });
             const result = await this.aggregate.sendMoney(transfer,"RECEIVE");
             return this.handleResponse(result, h);
         } catch (error: unknown) {
@@ -103,9 +108,9 @@ export class DFSPCoreConnectorRoutes<D> extends BaseRoutes {
 
     protected async updateInitiatedMerchantPayment(context: Context, request: Request, h: ResponseToolkit) {
         const { params } = context.request;
-        const transferAccept = request.payload as TCBSUpdateSendMoneyRequest;
-        this.logger.debug(`Transfer request ${transferAccept} with id ${params.transferId}`);
+        this.logger.debug('Merchant payment update received', { transferId: params.transferId });
         try {
+            const transferAccept = parseUpdateSendMoneyRequest(request.payload);
             const updateTransferRes = await this.aggregate.updateSendMoney(
                 transferAccept,
                 params.transferId as string,
@@ -129,7 +134,7 @@ export class DFSPCoreConnectorRoutes<D> extends BaseRoutes {
 
     protected async postAccounts(context: Context, request: Request, h: ResponseToolkit ){
         const account = request.payload as TAccountCreationRequest;
-        this.logger.debug(`Creation account ...`,account);
+        this.logger.debug('Creating accounts', { count: account.length });
         try{
             const accountRes = await this.aggregate.postAccounts(account);
             return this.handleResponse(accountRes,h);
@@ -151,4 +156,3 @@ export class DFSPCoreConnectorRoutes<D> extends BaseRoutes {
         } 
     }
 }
-7;

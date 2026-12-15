@@ -32,7 +32,7 @@ import { ILogger } from './infrastructure';
 import { components } from '@mojaloop/api-snippets/lib/sdk-scheme-adapter/v2_1_0/backend/openapi';
 import { components as OutboundComponents } from "@mojaloop/api-snippets/lib/sdk-scheme-adapter/v2_1_0/outbound/openapi";
 import { components as fspiopComponents } from '@mojaloop/api-snippets/lib/fspiop/v2_0/openapi';
-import { ICbsClient, TCBSConfig, TCbsSendMoneyRequest, TCbsSendMoneyResponse, TCBSUpdateSendMoneyRequest, TCBSUpdateSendMoneyResponse } from '../CBSClient';
+import { ICbsClient, TCBSConfig, TCbsMerchantPaymentRequest, TCbsSendMoneyRequest, TCbsSendMoneyResponse, TCBSUpdateSendMoneyRequest, TCBSUpdateSendMoneyResponse } from '../CBSClient';
 import { ISDKClient, TAccountCreationRequest, TAccountCreationResponse, TGetTransfersResponse } from '../SDKClient';
 import { IFxpCoreConnectorAgg, TFxpConfig } from '../FXPClient';
 
@@ -47,9 +47,27 @@ export interface IConnectorConfigSchema<D, F> {
     };
     sdkSchemeAdapter: {
         SDK_BASE_URL: string;
+        /** Per-request timeout against the scheme adapter, in ms. Default 5000. */
         HTTP_TIMEOUT?: number;
+        /** Base retry back-off, in ms. Default 250. */
         WAIT_TIME?: number;
+        /** Retry attempts beyond the first, for retryable failures only. Default 3. */
         TRANSACTION_EXECUTION_RETRIES?: number;
+        /** Back-off ceiling, in ms. Default 2000. */
+        MAX_BACKOFF?: number;
+        /** Total time a request may spend across all attempts, in ms. Default 15000. */
+        MAX_ELAPSED?: number;
+        /**
+         * Permits retrying POST and PATCH against the scheme adapter. Leave it
+         * off until an idempotency key and a deduplication store are in place.
+         */
+        RETRY_UNSAFE_METHODS?: boolean;
+        /** Concurrency ceiling on calls to the scheme adapter. Zero disables it. */
+        MAX_CONCURRENT_REQUESTS?: number;
+        /** Consecutive failures that open the circuit breaker. Zero disables it. */
+        CIRCUIT_BREAKER_FAILURE_THRESHOLD?: number;
+        /** How long the breaker stays open before admitting a probe, in ms. */
+        CIRCUIT_BREAKER_RESET_TIMEOUT?: number;
     }
     cbs?: TCBSConfig<D>;
     fxpConfig?: TFxpConfig<F>
@@ -192,7 +210,8 @@ export interface IDFSPCoreConnectorAggregate<D> {
     quoteRequest(quoteRequest: TQuoteRequest): Promise<TQuoteResponse>;
     receiveAndReserveTransfer(transfer: TtransferRequest): Promise<TtransferResponse>;
     updateAndCommitTransferOnPatchNotification(updateTransferPayload: TtransferPatchNotificationRequest, transferId: string): Promise<void>;
-    sendMoney(transfer: TCbsSendMoneyRequest, amountType: "SEND" | "RECEIVE"): Promise<TCbsSendMoneyResponse>;
+    /** The RECEIVE path carries a merchant payment, so the union is stated. */
+    sendMoney(transfer: TCbsSendMoneyRequest | TCbsMerchantPaymentRequest, amountType: "SEND" | "RECEIVE"): Promise<TCbsSendMoneyResponse>;
     updateSendMoney(updateSendMoneyDeps: TCBSUpdateSendMoneyRequest, transferId: string): Promise<TCBSUpdateSendMoneyResponse>
     getTransfers(transferId: string): Promise<TGetTransfersResponse>;
     postAccounts(accounts: TAccountCreationRequest):Promise<TAccountCreationResponse>;

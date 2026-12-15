@@ -118,9 +118,28 @@ export type TSDKClientDeps = {
     logger: ILogger;
     httpClient: IHTTPClient;
     schemeAdapterUrl: string;
+    /** Base back-off between retries, in ms. Default 250. */
     waitTime?: number;
+    /** Maximum retry attempts beyond the first. Default 3. */
     retries?: number;
+    /** Per-request timeout, in ms. Default 5000. */
     httpTimeout?: number;
+    /** Back-off ceiling, in ms. Default 2000. */
+    maxBackoffMs?: number;
+    /** Total time a request may spend across all attempts, in ms. Default 15000. */
+    maxElapsedMs?: number;
+    /**
+     * Permits retrying POST and PATCH. Leave this off until the caller supplies
+     * an idempotency key and a deduplication store; a repeated POST /transfers
+     * can otherwise initiate a second payment.
+     */
+    retryUnsafeMethods?: boolean;
+    /** Concurrency ceiling on calls to the scheme adapter. Zero disables it. */
+    maxConcurrentRequests?: number;
+    /** Consecutive failures that open the circuit breaker. Zero disables it. */
+    circuitBreakerFailureThreshold?: number;
+    /** How long the breaker stays open before admitting a probe, in ms. Default 30000. */
+    circuitBreakerResetTimeoutMs?: number;
 };
 
 export interface ISDKClient {

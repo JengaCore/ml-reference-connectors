@@ -37,6 +37,33 @@ export type TCBSConfig<C> = {
     SUPPORTED_ID_TYPE: components['schemas']['PartyIdType'];
     config: C;
     CURRENCY_MODE?: "multiple" | "single";
+    /**
+     * Rejects a quote or reserve request whose extensionLists are incomplete.
+     * Absent or false, the shortfall is logged and the request proceeds, which
+     * is the behaviour this library shipped with.
+     */
+    ENFORCE_EXTENSION_LISTS?: boolean;
+};
+
+/**
+ * The payer as the DFSP-facing specification describes it.
+ *
+ * Optionality here mirrors the specification exactly. Fields the specification
+ * permits absent are optional in the type, so the compiler can no longer be told
+ * a value is present that the validator admits missing.
+ */
+export type TCbsPayer = {
+    name: string;
+    payerId: string;
+    firstName?: string;
+    middleName?: string;
+    lastName?: string;
+    DateAndPlaceOfBirth?: {
+        BirthDt: string;
+        PrvcOfBirth?: string;
+        CityOfBirth: string;
+        CtryOfBirth: string;
+    };
 };
 
 export type TCbsSendMoneyRequest = {
@@ -46,19 +73,10 @@ export type TCbsSendMoneyRequest = {
     payeeIdType: components['schemas']['PartyIdType'];
     sendAmount: string;
     sendCurrency: components['schemas']['Currency'];
-    receiveCurrency: components['schemas']['Currency'];
-    purposeCode: string;
+    receiveCurrency?: components['schemas']['Currency'];
+    purposeCode?: string;
     transactionType: components['schemas']['transferTransactionType'];
-    payer: {
-        name: string;
-        payerId: string;
-        DateAndPlaceOfBirth: {
-            BirthDt: string;
-            PrvcOfBirth: string;
-            CityOfBirth: string;
-            CtryOfBirth: string;
-        };
-    };
+    payer: TCbsPayer;
 };
 
 export type TCbsMerchantPaymentRequest = {
@@ -69,18 +87,9 @@ export type TCbsMerchantPaymentRequest = {
     sendCurrency: components['schemas']['Currency'];
     receiveAmount: string;
     receiveCurrency: components['schemas']['Currency'];
-    purposeCode: string;
+    purposeCode?: string;
     transactionType: components['schemas']['transferTransactionType'];
-    payer: {
-        name: string;
-        payerId: string;
-        DateAndPlaceOfBirth: {
-            BirthDt: string;
-            PrvcOfBirth: string;
-            CityOfBirth: string;
-            CtryOfBirth: string;
-        };
-    };
+    payer: TCbsPayer;
 };
 
 export type TCbsSendMoneyResponse = {
@@ -119,6 +128,11 @@ export type TGetKycArgs = {
 
 export interface ICbsClient {
     logger: ILogger;
+    /**
+     * Optional readiness probe. Implement it to have the core connector report
+     * the core banking system's reachability on GET /ready.
+     */
+    healthCheck?(): Promise<boolean>;
     getAccountInfo(deps: TGetKycArgs): Promise<Party>;
     getAccountDiscoveryExtensionLists(): TPayeeExtensionListEntry[];
     getQuote(quoteRequest: TQuoteRequest): Promise<TQuoteResponse>;

@@ -26,11 +26,27 @@
 'use strict';
 
 import { SDKClient } from './SDKClient';
+import { TSDKClientDeps } from './types';
 import { IHTTPClient, ILogger } from '../interfaces';
 
+/** Resilience and retry settings, beyond the four positional arguments. */
+export type TSDKClientOptions = Omit<
+    TSDKClientDeps,
+    'logger' | 'httpClient' | 'schemeAdapterUrl' | 'waitTime' | 'retries' | 'httpTimeout'
+>;
+
 export class SDKClientFactory {
-    static getSDKClientInstance(logger: ILogger, httpClient: IHTTPClient, sdk_url: string, waitTime?: number, retries?: number, httpTimeout?: number ) {
+    static getSDKClientInstance(
+        logger: ILogger,
+        httpClient: IHTTPClient,
+        sdk_url: string,
+        waitTime?: number,
+        retries?: number,
+        httpTimeout?: number,
+        options: TSDKClientOptions = {},
+    ) {
         return new SDKClient({
+            ...options,
             logger,
             httpClient,
             schemeAdapterUrl: sdk_url,
